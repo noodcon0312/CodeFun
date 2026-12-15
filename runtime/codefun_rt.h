@@ -27,9 +27,6 @@
 #if defined(W_POSIX) && !defined(CODEFUN_NO_FIBERS)
 #define W_FIBERS 1
 #include <ucontext.h>
-/* the context routines are deprecated on macos (and by posix, which obsoleted them) but they are the
- * only portable way to run a task on its own stack, so they are used on purpose and wrapped once here:
- * a build with -Wall -Wextra must stay quiet whatever the system header says about them */
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -47,13 +44,11 @@ static void w_uc_make(ucontext_t *u, void (*fn)(void)) { makecontext(u, fn, 0); 
 #endif
 #endif
 #if defined(__APPLE__) && defined(__clang__)
-/* the sdk deprecates the fibre api, and this file is one translation unit with the program it serves:
- * keep that one class of warning from reaching a program that is built with -Wall */
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #endif
 #ifdef _WIN32
 #ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0600     /* condition variables for channels */
+#define _WIN32_WINNT 0x0600
 #endif
 #include <windows.h>
 #endif
@@ -619,7 +614,6 @@ static void w_on_cpu(int sig) {
 static char w_altstack[1 << 16];
 #endif
 
-/* ---- async tasks --------------------------------------------------------- */
 static int64_t w_tasks_live;
 #define W_MAX_TASKS 4096
 #define W_FIBER_STACK ((int64_t)128 << 10)
@@ -815,7 +809,6 @@ static w_task *w_task_new(void (*entry)(void *), void *arg, int64_t argsize, int
         w_panic(loc, "cannot protect a task stack");
     }
     t->stack = st;
-    /* the argument block starts with the task pointer, so the body can store its result */
     if (arg && argsize >= (int64_t)sizeof(w_task *)) *(w_task **)arg = t;
     if (w_uc_get(&t->ctx) != 0) {
         munmap(st, total);
@@ -893,9 +886,6 @@ static void w_task_drop(w_task *t) {
     w_task_wait(t, 0);
     w_task_release(t);
 }
-/* ---- end of async tasks -------------------------------------------------- */
-
-/* ---- channels ------------------------------------------------------------ */
 typedef struct w_chan_node {
     struct w_chan_node *next;
     int64_t n;
@@ -955,7 +945,6 @@ static void w_chan_wake(w_chan *c) {
 }
 
 #ifdef W_FIBERS
-/* a task that waits for a value is parked, not blocked, so the worker keeps running */
 static void w_chan_wake_tasks(w_chan *c) {
     w_task *w;
     if (!c->waiters) return;
@@ -1092,13 +1081,11 @@ static void w_chan_close(w_chan *c) {
     w_chan_wake_tasks(c);
     w_chan_unlock(c);
 }
-/* ---- end of channels ----------------------------------------------------- */
-/* ---- sleeping ------------------------------------------------------------ */
 #ifdef W_FIBERS
 typedef struct w_timer {
     struct w_timer *next;
     w_task *t;
-    int64_t at;         /* absolute deadline, nanoseconds since the epoch */
+    int64_t at;
     int64_t id;
 } w_timer;
 static pthread_mutex_t w_tm_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1193,7 +1180,6 @@ static void w_sleep(int64_t ms, int32_t loc) {
     }
 #endif
 }
-/* ---- end of sleeping ----------------------------------------------------- */
 
 
 static void w_init(int64_t memmb, int64_t depth, int64_t outmb, int64_t cpu, int64_t filemb, const char *const *files) {

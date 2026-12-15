@@ -74,7 +74,6 @@ static char *quoted(const char *a) {
 }
 #endif
 
-/* windows has no setenv, and the child is started from the C runtime environment */
 static void set_env_var(const char *name, const char *val) {
 #ifdef _WIN32
     if (_putenv_s(name, val) != 0) fprintf(stderr, "codefun: cannot set `%s`\n", name);

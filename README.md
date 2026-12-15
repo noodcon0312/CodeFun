@@ -1,6 +1,5 @@
 Hello!
 
-[![CI](https://img.shields.io/github/actions/workflow/status/noodcon0312/CodeFun/ci.yml?branch=main&label=CI)](https://github.com/noodcon0312/CodeFun/actions)
 [![Version](https://img.shields.io/github/v/tag/noodcon0312/CodeFun?sort=semver)](https://github.com/noodcon0312/CodeFun/tags)
 ![Status](https://img.shields.io/badge/status-pre--beta-purple)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow)](LICENSE)
