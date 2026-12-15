@@ -8,6 +8,7 @@ This document describes the grammar, the types, the ownership rules and what get
 ## 1. Lexical structure
 
 * Blocks use **indentation** (spaces only; tabs are an error). No braces, no semicolons.
+* Files are UTF-8. A leading byte-order mark and Windows line endings are accepted, so an editor that adds them cannot break a program.
 * `#` starts a comment. Newlines inside `()` / `[]` do not end a statement.
 * Keywords (24): `let mut fn if elif else while for in return break continue struct const import permit extern list pass true false and or not`
 * A **lifetime** is written `'a`: an apostrophe followed by a name. Lifetimes appear only in brackets (`fn f['a](...)`)

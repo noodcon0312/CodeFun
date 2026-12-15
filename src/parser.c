@@ -699,6 +699,10 @@ static char *read_all(const char *path, int *len) {
     fclose(f);
     if (bad) { xfree(b); return NULL; }
     b[got] = 0;
+    if (got >= 3 && (unsigned char)b[0] == 0xEF && (unsigned char)b[1] == 0xBB && (unsigned char)b[2] == 0xBF) {
+        memmove(b, b + 3, got - 2);
+        got -= 3;
+    }
     *len = (int)got;
     return b;
 }

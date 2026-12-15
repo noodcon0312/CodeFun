@@ -154,15 +154,21 @@ static Diag **diags; static int ndiags, capdiags;
 
 static char *vf(const char *fmt, va_list ap) { return xvfmt(fmt, ap); }
 
+#define MAX_DIAGS 64
+static int nsuppressed;
+
 Diag *derr(const char *code, const char *cat, Loc loc, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     char *msg = vf(fmt, ap);
     va_end(ap);
+    int same = 0;
     for (int i = 0; i < ndiags; i++)
-        if (diags[i]->loc.file == loc.file && diags[i]->loc.off == loc.off &&
-            strcmp(diags[i]->code, code) == 0 && strcmp(diags[i]->msg, msg) == 0)
-            return xalloc(sizeof(Diag));
+        if (diags[i]->loc.file == loc.file && diags[i]->loc.off == loc.off && strcmp(diags[i]->code, code) == 0) {
+            if (strcmp(diags[i]->msg, msg) == 0) return xalloc(sizeof(Diag));
+            if (++same >= 2) { nsuppressed++; return xalloc(sizeof(Diag)); }
+        }
+    if (ndiags >= MAX_DIAGS) { nsuppressed++; return xalloc(sizeof(Diag)); }
     Diag *d = xalloc(sizeof(Diag));
     d->code = code; d->cat = cat; d->loc = loc; d->msg = msg;
     if (ndiags >= capdiags) {
@@ -249,5 +255,7 @@ void diag_print_all(void) {
         if (d->help) fprintf(stderr, "\n>%s<\n", d->help);
         fputc('\n', stderr);
     }
+    if (nsuppressed)
+        fprintf(stderr, "%d more error%s not shown; fix the ones above first\n", nsuppressed, nsuppressed == 1 ? " was" : "s were");
     fprintf(stderr, "%d error%s found, program not run\n", ndiags, ndiags == 1 ? "" : "s");
 }

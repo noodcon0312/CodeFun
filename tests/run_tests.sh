@@ -20,6 +20,20 @@ for f in examples/ok/hello examples/ok/loops examples/ok/ownership examples/ok/m
     if [ "$out" = "$(cat tests/expected/$name.out)" ]; then ok "$f"; else bad "$f" "output differs"; fi
 done
 
+if $W run --leak-check 2>&1 | grep -q "the file comes before the options"; then ok "options before the file are explained"; else bad "options before the file" "no hint"; fi
+printf '\357\273\277fn main():\n    print(1)\n' > /tmp/codefun_bom.$$.fun
+out=$($W run /tmp/codefun_bom.$$.fun 2>&1)
+if [ "$out" = "1" ]; then ok "a leading byte-order mark is ignored"; else bad "byte-order mark" "$out"; fi
+printf 'fn main():\r\n    print(2)\r\n' > /tmp/codefun_crlf.$$.fun
+out=$($W run /tmp/codefun_crlf.$$.fun 2>&1)
+if [ "$out" = "2" ]; then ok "Windows line endings are accepted"; else bad "carriage returns" "$out"; fi
+mkdir -p bomtmp.$$
+printf '\357\273\277fn f() -> int:\n    return 3\n' > bomtmp.$$/bommod.fun
+printf 'import bommod\nfn main():\n    print(bommod.f())\n' > bomtmp.$$/main.fun
+out=$($W run bomtmp.$$/main.fun 2>&1)
+if [ "$out" = "3" ]; then ok "an imported module may start with a byte-order mark"; else bad "byte-order mark in module" "$out"; fi
+rm -rf bomtmp.$$ /tmp/codefun_bom.$$.fun /tmp/codefun_crlf.$$.fun
+
 echo "== rejected programs (must not run; must report the listed error codes)"
 check_reject() {
     f=$1; shift
@@ -61,6 +75,11 @@ check_reject tests/reject/lifetime_mismatch.fun 0205
 check_reject tests/reject/lifetime_through_call.fun 0205
 check_reject tests/reject/lifetime_through_index.fun 0205
 check_reject tests/reject/join_no_typearg.fun 0101
+check_reject tests/reject/generic_recursion.fun 0101
+out=$($W check tests/reject/generic_recursion.fun 2>&1)
+n=$(printf '%s\n' "$out" | grep -c '^\[')
+if [ "$n" -le 8 ]; then ok "runaway generic recursion reports few errors ($n)"; else bad "runaway generic recursion" "$n errors"; fi
+if [ "$(printf '%s' "$out" | wc -c)" -le 4096 ]; then ok "runaway generic recursion stays short"; else bad "runaway generic recursion" "long output"; fi
 check_reject tests/reject/lifetime_missing.fun 0206
 check_reject tests/reject/thread_ref_param.fun 0101
 check_reject tests/reject/generic_no_infer.fun 0101

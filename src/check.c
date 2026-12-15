@@ -60,8 +60,9 @@ static const char *lt_disp(const char *lt) {
     return b;
 }
 
-char *type_str(Type *t) {
+static char *type_str_d(Type *t, int d) {
     if (!t) return "?";
+    if (d > 5) return "...";
     switch (t->kind) {
     case TY_ERR: return "{error}";
     case TY_UNIT: return "()";
@@ -69,23 +70,24 @@ char *type_str(Type *t) {
     case TY_FLOAT: return "float";
     case TY_BOOL: return "bool";
     case TY_STR: return "str";
-    case TY_ARRAY: return xfmt("[%s; %lld]", type_str(t->elem), (long long)t->n);
-    case TY_LIST: return xfmt("list[%s]", type_str(t->elem));
+    case TY_ARRAY: return xfmt("[%s; %lld]", type_str_d(t->elem, d + 1), (long long)t->n);
+    case TY_LIST: return xfmt("list[%s]", type_str_d(t->elem, d + 1));
     case TY_STRUCT: return t->sd->key;
     case TY_NAMED: return t->name;
     case TY_PARAM: return t->name;
     case TY_APP: {
         char *r = xfmt("%s[", t->name);
-        for (int i = 0; i < t->ntargs; i++) r = xfmt("%s%s%s", r, i ? ", " : "", type_str(t->targs[i]));
+        for (int i = 0; i < t->ntargs; i++) r = xfmt("%s%s%s", r, i ? ", " : "", type_str_d(t->targs[i], d + 1));
         return xfmt("%s]", r);
     }
-    case TY_HANDLE: return xfmt("JoinHandle[%s]", type_str(t->elem));
+    case TY_HANDLE: return xfmt("JoinHandle[%s]", type_str_d(t->elem, d + 1));
     case TY_REF:
-        if (t->ltime) return xfmt(t->mut ? "&'%s mut %s" : "&'%s %s", lt_disp(t->ltime), type_str(t->elem));
-        return xfmt(t->mut ? "&mut %s" : "&%s", type_str(t->elem));
+        if (t->ltime) return xfmt(t->mut ? "&'%s mut %s" : "&'%s %s", lt_disp(t->ltime), type_str_d(t->elem, d + 1));
+        return xfmt(t->mut ? "&mut %s" : "&%s", type_str_d(t->elem, d + 1));
     }
     return "?";
 }
+char *type_str(Type *t) { return type_str_d(t, 0); }
 
 int teq(Type *a, Type *b) {
     if (!a || !b || a->kind == TY_ERR || b->kind == TY_ERR) return 1;

@@ -194,6 +194,10 @@ static int64_t parse_limit(const char *s) {
 int main(int argc, char **argv) {
     if (argc < 3) { usage(); return 2; }
     const char *cmd = argv[1], *file = argv[2], *outpath = NULL;
+    if (file[0] == '-' && !file_exists(file)) {
+        fprintf(stderr, "codefun: the file comes before the options, e.g. `codefun %s prog.fun %s`\n", cmd, file);
+        return 2;
+    }
     int leak = 0, keep = 0, nlinkdirs = 0;
     char *linkdirs[16];
     slashes(argv[2]);
