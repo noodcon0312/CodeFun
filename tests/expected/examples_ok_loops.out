@@ -1,0 +1,16 @@
+fibonacci:
+  fib( 0 ) = 0
+  fib( 1 ) = 1
+  fib( 2 ) = 1
+  fib( 3 ) = 2
+  fib( 4 ) = 3
+  fib( 5 ) = 5
+  fib( 6 ) = 8
+  fib( 7 ) = 13
+  fib( 8 ) = 21
+  fib( 9 ) = 34
+20! = 2432902008176640000
+primes below 50 : 15
+97 prime? true  91 prime? false
+mean = 5.0  sqrt(2) = 1.4142135623730951
+wrapped: -9223372036854775808

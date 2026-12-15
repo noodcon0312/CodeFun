@@ -1,0 +1,6 @@
+/codefun
+/codefun.exe
+/out/
+*.o
+codefun_demo_*
+.DS_Store
