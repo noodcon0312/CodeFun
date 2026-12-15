@@ -14,6 +14,7 @@ static int lend[128];
 static int nloop;
 static char **cur_tparams;
 static int cur_ntparams;
+static Type *cur_self;
 static Type *cur_expect;
 static char **cur_ltparams;
 static int cur_nltparams;
@@ -25,6 +26,10 @@ static Type *subst_type(Type *t, char **tps, int ntps, Type **targs);
 static StructDecl *instantiate_struct(StructDecl *tmpl, Type **targs, int ntargs, Loc at);
 static FnDecl *instantiate_fn(FnDecl *tmpl, Type **targs, int ntargs, Loc at);
 static void process_lifetimes(FnDecl *f);
+static FnDecl *impl_method(ImplDecl *im, const char *name);
+static FnDecl *impl_method_for(const char *name, StructDecl *sd, ImplDecl **which);
+static ImplDecl *impl_for_type(const char *trait_key, Type *t);
+static void check_bound_satisfied(const char *key, Type *t, const char *owner, Loc at, Loc bound_at, int argno);
 static int find_tparam_in(char **tps, int ntps, const char *name) {
     for (int i = 0; i < ntps; i++) if (!strcmp(tps[i], name)) return i;
     return -1;
@@ -81,6 +86,8 @@ static char *type_str_d(Type *t, int d) {
         return xfmt("%s]", r);
     }
     case TY_HANDLE: return xfmt("JoinHandle[%s]", type_str_d(t->elem, d + 1));
+    case TY_TASK: return xfmt("Task[%s]", d < 4 ? type_str_d(t->elem, d + 1) : "...");
+    case TY_CHAN: return xfmt("Channel[%s]", d < 4 ? type_str_d(t->elem, d + 1) : "...");
     case TY_REF:
         if (t->ltime) return xfmt(t->mut ? "&'%s mut %s" : "&'%s %s", lt_disp(t->ltime), type_str_d(t->elem, d + 1));
         return xfmt(t->mut ? "&mut %s" : "&%s", type_str_d(t->elem, d + 1));
@@ -104,6 +111,8 @@ int teq(Type *a, Type *b) {
         return 1;
     }
     case TY_HANDLE: return teq(a->elem, b->elem);
+    case TY_TASK: return teq(a->elem, b->elem);
+    case TY_CHAN: return teq(a->elem, b->elem);
     default: return 1;
     }
 }
@@ -115,7 +124,7 @@ static int assignable(Type *dst, Type *src) {
 
 int is_copy(Type *t) {
     switch (t->kind) {
-    case TY_STR: case TY_LIST: case TY_HANDLE: return 0;
+    case TY_STR: case TY_LIST: case TY_HANDLE: case TY_TASK: case TY_CHAN: return 0;
     case TY_ARRAY: return is_copy(t->elem);
     case TY_STRUCT: {
         StructDecl *s = t->sd;
@@ -131,7 +140,7 @@ int is_copy(Type *t) {
 }
 static int has_handle(Type *t, int depth) {
     if (depth > 500) return 0;
-    if (t->kind == TY_HANDLE) return 1;
+    if (t->kind == TY_HANDLE || t->kind == TY_TASK) return 1;
     if (t->kind == TY_LIST || t->kind == TY_ARRAY) return has_handle(t->elem, depth + 1);
     if (t->kind != TY_STRUCT) return 0;
     if (t->sd->close) return 1;
@@ -140,7 +149,7 @@ static int has_handle(Type *t, int depth) {
 }
 int needs_drop(Type *t) {
     switch (t->kind) {
-    case TY_STR: case TY_LIST: case TY_HANDLE: return 1;
+    case TY_STR: case TY_LIST: case TY_HANDLE: case TY_TASK: case TY_CHAN: return 1;
     case TY_ARRAY: return needs_drop(t->elem);
     case TY_STRUCT:
         if (t->sd->close) return 1;
@@ -167,6 +176,7 @@ static int64_t type_bytes(Type *t) {
     case TY_INT: case TY_FLOAT: case TY_REF: r = 8; break;
     case TY_BOOL: r = 1; break;
     case TY_STR: case TY_LIST: case TY_HANDLE: r = 24; break;
+    case TY_TASK: case TY_CHAN: r = 16; break;
     case TY_ARRAY: {
         int64_t e = type_bytes(t->elem);
         if (t->n > 0 && e > CAP / t->n) r = CAP;
@@ -214,6 +224,7 @@ RET *NAME(const char *key) { \
         if (!strcmp(tab[h]->key, key)) return tab[h]; \
     return NULL; \
 }
+KEY_INDEX(TraitDecl, find_trait, P.traits)
 KEY_INDEX(FnDecl, find_fn, P.fns)
 static KEY_INDEX(StructDecl, find_struct, P.structs)
 static KEY_INDEX(ConstDecl, find_const, P.consts)
@@ -224,7 +235,8 @@ static const struct { const char *name; int id; } builtins[] = {
     {"sqrt", B_SQRT}, {"abs", B_ABS}, {"fabs", B_FABS}, {"min", B_MIN}, {"max", B_MAX},
     {"wrap_add", B_WADD}, {"wrap_sub", B_WSUB}, {"wrap_mul", B_WMUL}, {"char_at", B_CHAR_AT},
     {"substr", B_SUBSTR}, {"assert", B_ASSERT}, {"read_file", B_READ_FILE},
-    {"write_file", B_WRITE_FILE}, {"spawn", B_SPAWN}, {"join", B_JOIN}, {NULL, 0}
+    {"write_file", B_WRITE_FILE}, {"spawn", B_SPAWN}, {"join", B_JOIN}, {"await", B_AWAIT},
+    {"send", B_SEND}, {"recv", B_RECV}, {"close", B_CLOSE_CHAN}, {"share", B_SHARE}, {"sleep", B_SLEEP}, {NULL, 0}
 };
 static int builtin_id(const char *n) {
     for (int i = 0; builtins[i].name; i++) if (!strcmp(builtins[i].name, n)) return builtins[i].id;
@@ -401,6 +413,9 @@ static StructDecl *instantiate_struct(StructDecl *tmpl, Type **targs, int ntargs
         key = inst_key_n(tmpl->key, targs, ntargs, n);
         ex = find_struct(key);
     }
+    for (int i = 0; i < tmpl->ntparams; i++)
+        if (i < tmpl->ntbounds)
+            check_bound_satisfied(tmpl->tbounds[i], targs[i], tmpl->name, at, tmpl->loc, i + 1);
     if (!instantiation_budget(tmpl->name, at)) return tmpl;
     StructDecl *s = xalloc(sizeof(StructDecl));
     s->name = tmpl->name;
@@ -465,12 +480,16 @@ static FnDecl *instantiate_fn(FnDecl *tmpl, Type **targs, int ntargs, Loc at) {
         key = inst_key_n(tmpl->key, targs, ntargs, n);
         ex = find_fn(key);
     }
+    for (int i = 0; i < tmpl->ntparams; i++)
+        if (i < tmpl->ntbounds)
+            check_bound_satisfied(tmpl->tbounds[i], targs[i], tmpl->name, at, tmpl->loc, i + 1);
     if (!instantiation_budget(tmpl->name, at)) return tmpl;
     FnDecl *f = xalloc(sizeof(FnDecl));
     f->name = tmpl->name;
     f->key = key;
     f->mod = tmpl->mod;
     f->modi = tmpl->modi;
+    f->is_async = tmpl->is_async;
     f->loc = tmpl->loc;
     f->origin = tmpl;
     f->ltparams = tmpl->ltparams;
@@ -550,6 +569,8 @@ static void unify_type(Type *pat, Type *arg, FnDecl *tmpl, Type **targs, int *bo
     if (pat->kind == TY_ARRAY && arg->kind == TY_ARRAY) { unify_type(pat->elem, arg->elem, tmpl, targs, bound, at); return; }
     if (pat->kind == TY_REF && arg->kind == TY_REF) { unify_type(pat->elem, arg->elem, tmpl, targs, bound, at); return; }
     if (pat->kind == TY_HANDLE && arg->kind == TY_HANDLE) { unify_type(pat->elem, arg->elem, tmpl, targs, bound, at); return; }
+    if (pat->kind == TY_TASK && arg->kind == TY_TASK) { unify_type(pat->elem, arg->elem, tmpl, targs, bound, at); return; }
+    if (pat->kind == TY_CHAN && arg->kind == TY_CHAN) { unify_type(pat->elem, arg->elem, tmpl, targs, bound, at); return; }
     if (pat->kind == TY_APP && arg->kind == TY_STRUCT && arg->sd->generic_origin) {
         StructDecl *origin = arg->sd->generic_origin;
         if (!strcmp(pat->name, origin->key) && pat->ntargs == arg->sd->ngtargs) {
@@ -591,6 +612,8 @@ static void unify_struct_field(Type *pat, Type *arg, StructDecl *tmpl, Type **ta
     if (pat->kind == TY_ARRAY && arg->kind == TY_ARRAY) { unify_struct_field(pat->elem, arg->elem, tmpl, targs, bound, at); return; }
     if (pat->kind == TY_REF && arg->kind == TY_REF) { unify_struct_field(pat->elem, arg->elem, tmpl, targs, bound, at); return; }
     if (pat->kind == TY_HANDLE && arg->kind == TY_HANDLE) { unify_struct_field(pat->elem, arg->elem, tmpl, targs, bound, at); return; }
+    if (pat->kind == TY_TASK && arg->kind == TY_TASK) { unify_struct_field(pat->elem, arg->elem, tmpl, targs, bound, at); return; }
+    if (pat->kind == TY_CHAN && arg->kind == TY_CHAN) { unify_struct_field(pat->elem, arg->elem, tmpl, targs, bound, at); return; }
     if (pat->kind == TY_APP && arg->kind == TY_STRUCT && arg->sd->generic_origin) {
         StructDecl *origin = arg->sd->generic_origin;
         if (!strcmp(pat->name, origin->key) && pat->ntargs == arg->sd->ngtargs) {
@@ -675,6 +698,7 @@ static void suggest_name(Diag *d, const char *needle, int kind, const char *modu
     int best = 99, ties = 0;
     const char *pick = NULL;
     for (int i = 0; i < names.n; i++) {
+        if (!strcmp(needle, names.a[i])) continue;
         int dist = name_distance(needle, names.a[i]);
         if (dist < best) { best = dist; pick = names.a[i]; ties = 1; }
         else if (dist == best) ties++;
@@ -807,11 +831,50 @@ static Type *rt(Type *t, int top) {
             }
             break;
         }
+        if (!strcmp(ck, "Task") && !find_struct(t->name)) {
+            if (t->ntargs != 1) {
+                Diag *d = derr("0101", "type", t->loc, "`Task` takes exactly one type argument");
+                dlabel(d, "wrong number of type arguments");
+                t->kind = TY_ERR;
+                break;
+            }
+            Type *elem = rt(t->targs[0], 0);
+            t->kind = TY_TASK;
+            t->elem = elem;
+            t->targs = NULL; t->ntargs = 0;
+            if (!top) {
+                Diag *d = derr("0101", "type", t->loc, "a task cannot be stored inside a struct, an array or a list");
+                dlabel(d, "a task only lives in a local variable");
+                dhelp(d, "keep it in a `let` and `await` it there");
+                t->kind = TY_ERR;
+            }
+            break;
+        }
+        if (!strcmp(ck, "Channel") && !find_struct(t->name)) {
+            if (t->ntargs != 1) {
+                Diag *d = derr("0101", "type", t->loc, "`Channel` takes exactly one type argument");
+                dlabel(d, "wrong number of type arguments");
+                dhelp(d, "write the type of the values, for example `Channel[int]`");
+                t->kind = TY_ERR;
+                break;
+            }
+            Type *elem = rt(t->targs[0], 0);
+            t->kind = TY_CHAN;
+            t->elem = elem;
+            t->targs = NULL; t->ntargs = 0;
+            if (elem && (elem->kind == TY_REF || elem->kind == TY_HANDLE || elem->kind == TY_TASK || elem->kind == TY_UNIT)) {
+                Diag *d = derr("0101", "type", t->loc, "a channel cannot carry `%s`", type_str(elem));
+                dlabel(d, elem->kind == TY_REF ? "the value would outlive its owner" : "this type only lives in a local variable");
+                dhelp(d, "send owned data instead; what crosses a channel is copied or moved, never borrowed");
+                t->elem = ty_err;
+            }
+            break;
+        }
         StructDecl *sd = find_struct(t->name);
         if (!sd) {
             Diag *d = derr("0102", "type", t->loc, "cannot find type `%s` in this scope", t->name);
             dlabel(d, "unknown type");
-            dhelp(d, "built-in types are int, float, bool, str, [T; N], list[T], JoinHandle[T]; declare structs with `struct Name:`");
+            dhelp(d, "built-in types are int, float, bool, str, [T; N], list[T], JoinHandle[T], Task[T], Channel[T]; declare structs with `struct Name:`");
             suggest_name(d, t->name, SUG_TYPE, NULL);
             t->kind = TY_ERR;
             break;
@@ -848,7 +911,28 @@ static Type *rt(Type *t, int top) {
         }
         rt(t->elem, 0);
         break;
+    case TY_TASK:
+        if (!top) {
+            Diag *d = derr("0101", "type", t->loc, "a task cannot be stored inside a struct, an array or a list");
+            dlabel(d, "a task only lives in a local variable");
+            dhelp(d, "keep it in a `let` and `await` it there");
+            t->kind = TY_ERR;
+            break;
+        }
+        rt(t->elem, 0);
+        break;
     case TY_NAMED: {
+        if (!strcmp(t->name, "Self")) {
+            if (!cur_self) {
+                Diag *d = derr("0104", "trait", t->loc, "`Self` is only available inside a `trait` or an `impl`");
+                dlabel(d, "no type to stand for here");
+                dhelp(d, "write the concrete type, for example `&Point`");
+                t->kind = TY_ERR;
+                break;
+            }
+            *t = *cur_self;
+            break;
+        }
         if (find_tparam_in(cur_tparams, cur_ntparams, t->name) >= 0) {
             t->kind = TY_PARAM;
             break;
@@ -864,7 +948,7 @@ static Type *rt(Type *t, int top) {
         if (!sd) {
             Diag *d = derr("0102", "type", t->loc, "cannot find type `%s` in this scope", t->name);
             dlabel(d, "unknown type");
-            dhelp(d, "built-in types are int, float, bool, str, [T; N], list[T], JoinHandle[T]; declare structs with `struct Name:`");
+            dhelp(d, "built-in types are int, float, bool, str, [T; N], list[T], JoinHandle[T], Task[T], Channel[T]; declare structs with `struct Name:`");
             suggest_name(d, t->name, SUG_TYPE, NULL);
             t->kind = TY_ERR;
         } else if (sd->ntparams > 0) {
@@ -894,6 +978,29 @@ static Type *rt(Type *t, int top) {
         check_array_size(t, t->loc);
         break;
     case TY_LIST: rt(t->elem, 0); break;
+    case TY_CHAN: {
+        Type *el;
+        rt(t->elem, 1);
+        el = t->elem;
+        if (el && el->kind != TY_ERR && el->kind != TY_PARAM) {
+            if (el->kind == TY_REF) {
+                Diag *d = derr("0101", "type", t->loc, "a channel cannot carry a reference");
+                dlabel(d, "the value would outlive its owner");
+                dhelp(d, "send owned data instead; a reference never crosses to another thread");
+                t->elem = ty_err;
+            } else if (el->kind == TY_HANDLE || el->kind == TY_TASK) {
+                Diag *d = derr("0101", "type", t->loc, "a channel cannot carry a `%s`", type_str(el));
+                dlabel(d, "a handle only lives in a local variable");
+                dhelp(d, "send the value the task or thread produces, not the handle");
+                t->elem = ty_err;
+            } else if (el->kind == TY_UNIT) {
+                Diag *d = derr("0101", "type", t->loc, "a channel needs a value type");
+                dlabel(d, "`%s` carries nothing", type_str(t));
+                t->elem = ty_err;
+            }
+        }
+        break;
+    }
     case TY_REF:
         if (!top) {
             Diag *d = derr("0101", "type", t->loc, "references cannot be stored inside structs, arrays or lists");
@@ -1118,8 +1225,9 @@ static Type *tc_builtin(Expr *e, int bi, Expr **args, int n, int recvdone) {
         ARITY(1);
         Type *s = strip_ref(at[0]);
         if (s->kind == TY_ERR) return ty_int;
+        if (s->kind == TY_CHAN) return ty_int;
         if (s->kind != TY_STR && s->kind != TY_LIST && s->kind != TY_ARRAY) {
-            Diag *d = derr("0101", "type", args[0]->loc, "`len` expects a str, array or list, found `%s`", type_str(at[0]));
+            Diag *d = derr("0101", "type", args[0]->loc, "`len` expects a str, array, list or channel, found `%s`", type_str(at[0]));
             dlabel(d, "no length");
             return ty_int;
         }
@@ -1153,6 +1261,11 @@ static Type *tc_builtin(Expr *e, int bi, Expr **args, int n, int recvdone) {
     case B_CLONE: {
         ARITY(1);
         Type *s = strip_ref(at[0]);
+        if (s->kind == TY_CHAN) {
+            Diag *d = derr("0101", "type", args[0]->loc, "a channel cannot be cloned");
+            dlabel(d, "two handles would close the channel twice");
+            dhelp(d, "write `share(&ch)` to hand out another handle for the same channel");
+        }
         if (has_handle(s, 0)) {
             Diag *d = derr("0101", "type", args[0]->loc, "`%s` holds a C resource and cannot be cloned", type_str(s));
             dlabel(d, "two owners would close it twice");
@@ -1204,6 +1317,68 @@ static Type *tc_builtin(Expr *e, int bi, Expr **args, int n, int recvdone) {
             return ty_err;
         }
         return at[0]->elem ? at[0]->elem : ty_unit;
+    case B_AWAIT:
+        ARITY(1);
+        if (at[0]->kind == TY_ERR) return ty_err;
+        if (at[0]->kind != TY_TASK) {
+            Diag *d = derr("0101", "type", args[0]->loc, "`await` expects a `Task[T]`, found `%s`", type_str(at[0]));
+            dlabel(d, "not a task");
+            dhelp(d, "call an `async fn` to get one, then `await` that value");
+            return ty_err;
+        }
+        return at[0]->elem ? at[0]->elem : ty_unit;
+    case B_SEND: {
+        ARITY(2);
+        Type *c = strip_ref(at[0]);
+        if (c->kind == TY_ERR) return ty_unit;
+        if (c->kind != TY_CHAN) {
+            Diag *d = derr("0101", "type", args[0]->loc, "`send` needs a `Channel[T]`, found `%s`", type_str(at[0]));
+            dlabel(d, "not a channel");
+            dhelp(d, "create one with `channel[T]()` and share it with `share(ch)`");
+            return ty_unit;
+        }
+        if (!assignable(c->elem, at[1])) mismatch(args[1], c->elem, at[1]);
+        return ty_unit;
+    }
+    case B_RECV: {
+        ARITY(1);
+        Type *c = strip_ref(at[0]);
+        if (c->kind == TY_ERR) return ty_err;
+        if (c->kind != TY_CHAN) {
+            Diag *d = derr("0101", "type", args[0]->loc, "`recv` needs a `Channel[T]`, found `%s`", type_str(at[0]));
+            dlabel(d, "not a channel");
+            dhelp(d, "create one with `channel[T]()` and share it with `share(ch)`");
+            return ty_err;
+        }
+        return c->elem ? c->elem : ty_err;
+    }
+    case B_CLOSE_CHAN: {
+        ARITY(1);
+        Type *c = strip_ref(at[0]);
+        if (c->kind == TY_ERR) return ty_unit;
+        if (c->kind != TY_CHAN) {
+            Diag *d = derr("0101", "type", args[0]->loc, "`close` needs a `Channel[T]`, found `%s`", type_str(at[0]));
+            dlabel(d, "not a channel");
+            return ty_unit;
+        }
+        return ty_unit;
+    }
+    case B_SHARE: {
+        ARITY(1);
+        Type *c = strip_ref(at[0]);
+        if (c->kind == TY_ERR) return ty_err;
+        if (c->kind != TY_CHAN) {
+            Diag *d = derr("0101", "type", args[0]->loc, "`share` needs a `Channel[T]`, found `%s`", type_str(at[0]));
+            dlabel(d, "not a channel");
+            dhelp(d, "`share` hands out another handle for the same channel");
+            return ty_err;
+        }
+        return c;
+    }
+    case B_SLEEP:
+        ARITY(1);
+        WANT(0, ty_int);
+        return ty_unit;
     case B_SPAWN:
         return ty_err;
     }
@@ -1223,8 +1398,18 @@ static char *call_ltime(FnDecl *f, Expr **args, int total) {
     }
     return NULL;
 }
+static Type *task_of(Type *elem) {
+    Type *t = xalloc(sizeof(Type));
+    memset(t, 0, sizeof *t);
+    t->kind = TY_TASK;
+    t->elem = elem;
+    t->loc = elem ? elem->loc : (Loc){0};
+    return t;
+}
+
 static Type *call_ret_type(FnDecl *f, Expr **args, int total) {
     Type *r = f->ret ? f->ret : ty_unit;
+    if (f->is_async) return task_of(r);
     if (r->kind != TY_REF || !r->ltime) return r;
     Type *c = clone_type(r);
     c->ltime = call_ltime(f, args, total);
@@ -1288,6 +1473,13 @@ static Type *tc_call(Expr *e) {
         if (worker->is_extern) {
             Diag *d = derr("0101", "type", fa->loc, "cannot spawn an `extern fn` as a thread");
             dlabel(d, "C functions cannot be thread entry points");
+            for (int i = 1; i < e->nargs; i++) tc_expr(e->args[i], NULL);
+            return ty_err;
+        }
+        if (worker->is_async) {
+            Diag *d = derr("0101", "type", fa->loc, "`%s` is `async`, so it already runs on the executor", worker->name);
+            dlabel(d, "no thread needed");
+            dhelp(d, "call `%s(...)` to get a `Task`, then `await` it", worker->name);
             for (int i = 1; i < e->nargs; i++) tc_expr(e->args[i], NULL);
             return ty_err;
         }
@@ -1365,6 +1557,23 @@ static Type *tc_call(Expr *e) {
         fn = find_fn(mkkey(mod0, name));
         Type *st = strip_ref(rty);
         if (!fn && st->kind == TY_STRUCT) fn = find_fn(mkkey(st->sd->mod, name));
+        if (!fn && st->kind == TY_STRUCT) {
+            ImplDecl *which = NULL;
+            fn = impl_method_for(name, st->sd, &which);
+            if (!fn && which) {
+                Diag *d = derr("0104", "trait", c->loc, "more than one trait gives `%s` a method `%s`", st->sd->name, name);
+                dlabel(d, "ambiguous method");
+                for (int i = 0; i < P.impls.n; i++) {
+                    ImplDecl *im = P.impls.a[i];
+                    if (im->sd != st->sd || !impl_method(im, name)) continue;
+                    TraitDecl *tr = find_trait(im->trait_key);
+                    dnote(d, i < 6 ? im->loc : im->loc, "in trait `%s`", tr ? tr->name : im->trait_name);
+                }
+                dhelp(d, "rename one of the methods, or call the function that implements it directly");
+                for (int i = 0; i < e->nargs; i++) tc_expr(e->args[i], NULL);
+                return ty_err;
+            }
+        }
         if (!fn) bi = builtin_id(name);
     }
     int off = recv ? 1 : 0;
@@ -1386,7 +1595,17 @@ static Type *tc_call(Expr *e) {
             dlabel(d, "not found");
             dhelp(d, "check the spelling, or declare/import the function before calling it");
         }
-        if (recv) suggest_name(d, name, SUG_FUNCTION, NULL);
+        if (recv) {
+            Type *mt = strip_ref(rty);
+            for (int i = 0; i < P.impls.n && mt && mt->kind == TY_STRUCT; i++) {
+                ImplDecl *im = P.impls.a[i];
+                if (!im->sd || !impl_method(im, name)) continue;
+                TraitDecl *tr = find_trait(im->trait_key);
+                dhelp(d, "`%s` gets `%s` from trait `%s`; write `impl %s for %s:`", im->sd->name, name, tr ? tr->name : im->trait_name, tr ? tr->name : im->trait_name, type_str(mt));
+                break;
+            }
+            suggest_name(d, name, SUG_FUNCTION, NULL);
+        }
         else if (qual) suggest_name(d, name, SUG_FUNCTION, qual);
         else suggest_name(d, name, SUG_FUNCTION, NULL);
         for (int i = off; i < total; i++) tc_expr(args[i], NULL);
@@ -1742,6 +1961,7 @@ static Type *tc_expr_inner(Expr *e, Type *expect) {
         return at;
     }
     case E_LISTNEW: return rt(e->tref, 0);
+    case E_CHANNEW: return rt(e->tref, 0);
     }
     return ty_err;
 }
@@ -1976,9 +2196,251 @@ static void tc_block(Block *b) {
     syms.n = mark;
 }
 
+static FnDecl *impl_method(ImplDecl *im, const char *name) {
+    for (int i = 0; i < im->nfns; i++) if (!strcmp(im->fns[i]->name, name)) return im->fns[i];
+    return NULL;
+}
+static int trait_has_method(TraitDecl *tr, const char *name) {
+    for (int i = 0; i < tr->nmeth; i++) if (!strcmp(tr->methods[i].name, name)) return 1;
+    return 0;
+}
+static TraitMethod *trait_method(TraitDecl *tr, const char *name) {
+    for (int i = 0; i < tr->nmeth; i++) if (!strcmp(tr->methods[i].name, name)) return &tr->methods[i];
+    return NULL;
+}
+static int same_self(const char *a, const char *b) { return !strcmp(canon_key(a), canon_key(b)); }
+static ImplDecl *impl_of(const char *trait_key, StructDecl *sd) {
+    for (int i = 0; i < P.impls.n; i++) {
+        ImplDecl *im = P.impls.a[i];
+        if (im->sd == sd && same_self(im->trait_key, trait_key)) return im;
+    }
+    return NULL;
+}
+static ImplDecl *impl_for_type(const char *trait_key, Type *t) {
+    Type *st = strip_ref(t);
+    if (!st || st->kind != TY_STRUCT) return NULL;
+    return impl_of(trait_key, st->sd);
+}
+static FnDecl *impl_method_for(const char *name, StructDecl *sd, ImplDecl **which) {
+    FnDecl *found = NULL;
+    for (int i = 0; i < P.impls.n; i++) {
+        ImplDecl *im = P.impls.a[i];
+        if (im->sd != sd) continue;
+        FnDecl *f = impl_method(im, name);
+        if (!f) continue;
+        if (found) { if (which) *which = im; return NULL; }
+        found = f;
+        if (which) *which = im;
+    }
+    return found;
+}
+static Type *self_type_of(ImplDecl *im) {
+    Type *t = xalloc(sizeof(Type));
+    memset(t, 0, sizeof *t);
+    t->kind = TY_STRUCT;
+    t->sd = im->sd;
+    return t;
+}
+
+static char *bound_next(const char *key, int *pos) {
+    if (!key || *pos < 0) return NULL;
+    const char *p = key + *pos;
+    if (!*p) return NULL;
+    const char *plus = strchr(p, '+');
+    size_t n = plus ? (size_t)(plus - p) : strlen(p);
+    char *one = xalloc(n + 1);
+    memcpy(one, p, n);
+    one[n] = 0;
+    if (plus) *pos += (int)n + 1;
+    else *pos = -1;
+    return one;
+}
+
+static void check_bound_names(void) {
+    for (int i = 0; i < P.fns.n; i++) {
+        FnDecl *f = P.fns.a[i];
+        for (int k = 0; k < f->ntbounds; k++) {
+            int pos = 0;
+            char *one;
+            while ((one = bound_next(f->tbounds[k], &pos))) {
+                if (find_trait(one)) continue;
+                Diag *d = derr("0104", "trait", f->loc, "cannot find trait `%s`", one);
+                dlabel(d, "unknown trait in a bound");
+                dhelp(d, "declare it with `trait %s:`", one);
+            }
+        }
+    }
+    for (int i = 0; i < P.structs.n; i++) {
+        StructDecl *s = P.structs.a[i];
+        for (int k = 0; k < s->ntbounds; k++) {
+            int pos = 0;
+            char *one;
+            while ((one = bound_next(s->tbounds[k], &pos))) {
+                if (find_trait(one)) continue;
+                Diag *d = derr("0104", "trait", s->loc, "cannot find trait `%s`", one);
+                dlabel(d, "unknown trait in a bound");
+                dhelp(d, "declare it with `trait %s:`", one);
+            }
+        }
+    }
+}
+
+static void check_bound_satisfied(const char *key, Type *t, const char *owner, Loc at, Loc bound_at, int argno) {
+    if (!key || !t || t->kind == TY_ERR) return;
+    int pos = 0;
+    char *one;
+    while ((one = bound_next(key, &pos))) {
+        if (impl_for_type(one, t)) continue;
+        TraitDecl *tr = find_trait(one);
+        const char *tn = tr ? tr->name : one;
+        Type *st = strip_ref(t);
+        Diag *d = derr("0104", "trait", at, "`%s` does not implement `%s`, which `%s` requires", st ? type_str(st) : type_str(t), tn, owner);
+        dlabel(d, "type argument %d of `%s` is bound to `%s`", argno, owner, tn);
+        if (bound_at.line) dnote(d, bound_at, "bound declared here");
+        dhelp(d, "write `impl %s for %s:` with the methods the trait declares", tn, st ? type_str(st) : "the type");
+        return;
+    }
+}
+
+static void check_traits(void) {
+    check_bound_names();
+    for (int i = 0; i < P.traits.n; i++) {
+        TraitDecl *tr = P.traits.a[i];
+        TraitDecl *first = find_trait(tr->key);
+        if (first && first != tr) {
+            Diag *d = derr("0104", "trait", tr->loc, "trait `%s` is declared more than once", tr->name);
+            dlabel(d, "duplicate declaration");
+            dnote(d, first->loc, "first declared here");
+        }
+        if (tr->nmeth == 0) continue;
+        for (int m = 0; m < tr->nmeth; m++) {
+            TraitMethod *tm = &tr->methods[m];
+            if (tm->np == 0) {
+                Diag *d = derr("0104", "trait", tm->loc, "method `%s` of `%s` needs a receiver", tm->name, tr->name);
+                dlabel(d, "no parameters");
+                dhelp(d, "start with `self: &Self`, so a call like `value.%s()` knows what to borrow", tm->name);
+            } else if (!(tm->params[0].ty->kind == TY_REF && tm->params[0].ty->elem->kind == TY_NAMED
+                         && !strcmp(tm->params[0].ty->elem->name, "Self"))) {
+                Diag *d = derr("0104", "trait", tm->loc, "the first parameter of `%s` must be `&Self` or `&mut Self`", tm->name);
+                dlabel(d, "wrong receiver type");
+                dhelp(d, "write `fn %s(self: &Self)` or `fn %s(self: &mut Self)`", tm->name, tm->name);
+            }
+            for (int k = 0; k < m; k++) {
+                if (!strcmp(tr->methods[k].name, tm->name)) {
+                    Diag *d = derr("0104", "trait", tm->loc, "trait `%s` declares `%s` twice", tr->name, tm->name);
+                    dlabel(d, "duplicate method");
+                    dnote(d, tr->methods[k].loc, "first declared here");
+                }
+            }
+        }
+    }
+    for (int i = 0; i < P.impls.n; i++) {
+        ImplDecl *im = P.impls.a[i];
+        TraitDecl *tr = find_trait(im->trait_key);
+        if (!tr) {
+            Diag *d = derr("0104", "trait", im->loc, "cannot find trait `%s`", im->trait_name);
+            dlabel(d, "unknown trait");
+            dhelp(d, "declare it with `trait %s:` before implementing it", im->trait_name);
+            suggest_name(d, im->trait_name, SUG_TYPE, NULL);
+            continue;
+        }
+        Type *tg = im->target;
+        if (!tg) continue;
+        if (tg->kind != TY_NAMED) {
+            Diag *d = derr("0104", "trait", im->loc, "`impl %s for ...` needs a struct type", tr->name);
+            dlabel(d, "this is not a struct");
+            dhelp(d, "implement the trait for a struct you declare, for example `impl %s for Point:`", tr->name);
+            continue;
+        }
+        StructDecl *sd = find_struct(tg->name);
+        if (!sd) {
+            Diag *d = derr("0102", "type", tg->loc, "cannot find type `%s` in this scope", tg->name);
+            dlabel(d, "unknown type");
+            suggest_name(d, tg->name, SUG_TYPE, NULL);
+            continue;
+        }
+        if (sd->close) {
+            Diag *d = derr("0104", "trait", im->loc, "`%s` comes from C, so `impl %s for %s` is not allowed", sd->name, tr->name, sd->name);
+            dlabel(d, "extern handle type");
+            continue;
+        }
+        if (sd->ntparams > 0) {
+            Diag *d = derr("0104", "trait", im->loc, "`%s` is generic, and a trait cannot be implemented for it yet", sd->name);
+            dlabel(d, "generic struct");
+            dhelp(d, "implement the trait for a concrete struct, or wrap the generic one in one");
+            continue;
+        }
+        if (impl_of(tr->key, sd)) {
+            Diag *d = derr("0104", "trait", im->loc, "`%s` already implements `%s`", sd->name, tr->name);
+            dlabel(d, "second implementation");
+            dnote(d, impl_of(tr->key, sd)->loc, "first implemented here");
+            continue;
+        }
+        im->sd = sd;
+        Type *self_ty = self_type_of(im);
+        Type *saved_self = cur_self;
+        cur_self = self_ty;
+        for (int k = 0; k < im->nfns; k++) {
+            for (int j = 0; j < k; j++) {
+                if (strcmp(im->fns[j]->name, im->fns[k]->name)) continue;
+                Diag *d = derr("0104", "trait", im->fns[k]->loc, "`impl %s for %s` defines `%s` twice", tr->name, sd->name, im->fns[k]->name);
+                dlabel(d, "duplicate method");
+                dnote(d, im->fns[j]->loc, "first defined here");
+                break;
+            }
+        }
+        for (int k = 0; k < im->nfns; k++) {
+            FnDecl *f = im->fns[k];
+            TraitMethod *tm = trait_method(tr, f->name);
+            if (!tm) {
+                Diag *d = derr("0104", "trait", f->loc, "`%s` has no method `%s`", tr->name, f->name);
+                dlabel(d, "not declared by the trait");
+                dhelp(d, "remove it, or declare it in `trait %s:`", tr->name);
+                continue;
+            }
+            if (f->np != tm->np) {
+                Diag *d = derr("0104", "trait", f->loc, "`%s` declares `%s` with %d parameter%s, but this impl has %d", tr->name, f->name, tm->np, tm->np == 1 ? "" : "s", f->np);
+                dlabel(d, "different parameter count");
+                dnote(d, tm->loc, "declared here");
+                continue;
+            }
+            int bad = 0;
+            for (int p = 0; p < f->np && !bad; p++) {
+                Type *want = clone_type(tm->params[p].ty), *have = clone_type(f->params[p].ty);
+                rt(want, 1); rt(have, 1);
+                if (want->kind == TY_ERR || have->kind == TY_ERR) continue;
+                if (!teq(want, have)) {
+                    Diag *d = derr("0104", "trait", f->params[p].loc, "parameter `%s` has type `%s`, but `%s` declares `%s`", f->params[p].name, type_str(have), tr->name, type_str(want));
+                    dlabel(d, "different parameter type");
+                    dnote(d, tm->loc, "declared here");
+                    bad = 1;
+                }
+            }
+            if (bad) continue;
+            Type *wret = tm->ret ? clone_type(tm->ret) : NULL, *hret = f->ret ? clone_type(f->ret) : NULL;
+            if (wret) rt(wret, 1);
+            if (hret) rt(hret, 1);
+            if ((wret ? wret->kind : TY_UNIT) != (hret ? hret->kind : TY_UNIT) || (wret && hret && !teq(wret, hret))) {
+                Diag *d = derr("0104", "trait", f->loc, "`%s` returns `%s`, but `%s` declares `%s`", f->name, hret ? type_str(hret) : "()", tr->name, wret ? type_str(wret) : "()");
+                dlabel(d, "different return type");
+                dnote(d, tm->loc, "declared here");
+            }
+        }
+        for (int m = 0; m < tr->nmeth; m++) {
+            if (impl_method(im, tr->methods[m].name)) continue;
+            Diag *d = derr("0104", "trait", im->loc, "`impl %s for %s` does not provide `%s`", tr->name, sd->name, tr->methods[m].name);
+            dlabel(d, "missing method");
+            dnote(d, tr->methods[m].loc, "declared here");
+            dhelp(d, "add `fn %s(...)` to the impl block", tr->methods[m].name);
+        }
+        cur_self = saved_self;
+    }
+}
+
 static void check_fn(FnDecl *f) {
     if (f->ntparams > 0) return;
     fn0 = f; mod0 = f->mod;
+    cur_self = f->in_impl && f->in_impl->sd ? self_type_of(f->in_impl) : NULL;
     cur_tparams = NULL; cur_ntparams = 0;
     cur_ltparams = f->ltparams; cur_nltparams = f->nltparams;
     if (!f->origin) process_lifetimes(f);
@@ -2085,6 +2547,7 @@ void check_program(void) {
             dnote(d, first->loc, "first defined here");
         }
     }
+    check_traits();
     for (int i = 0; i < P.structs.n; i++) {
         StructDecl *s = P.structs.a[i];
         mod0 = s->mod;
@@ -2124,6 +2587,7 @@ void check_program(void) {
     for (int i = 0; i < P.fns.n; i++) {
         FnDecl *f = P.fns.a[i];
         mod0 = f->mod;
+        cur_self = f->in_impl && f->in_impl->sd ? self_type_of(f->in_impl) : NULL;
         cur_tparams = f->tparams; cur_ntparams = f->ntparams;
         cur_ltparams = f->ltparams; cur_nltparams = f->nltparams;
         for (int k = 0; k < f->np; k++) rt(f->params[k].ty, 1);
@@ -2131,6 +2595,7 @@ void check_program(void) {
     }
     cur_tparams = NULL; cur_ntparams = 0;
     cur_ltparams = NULL; cur_nltparams = 0;
+    cur_self = NULL;
     FnDecl *m = find_fn("main");
     if (!m) {
         Loc l = {0, 1, 1, 1, 0};
@@ -2140,6 +2605,26 @@ void check_program(void) {
     } else if (m->np != 0 || (m->ret && m->ret->kind != TY_UNIT)) {
         Diag *d = derr("0101", "type", m->loc, "`main` must take no parameters and return nothing");
         dlabel(d, "wrong signature for `main`");
+    } else if (m->is_async) {
+        Diag *d = derr("0101", "type", m->loc, "`main` cannot be `async`");
+        dlabel(d, "the program already starts on a thread");
+        dhelp(d, "call `async` functions from `main` and `await` the tasks there");
+    }
+    for (int i = 0; i < P.fns.n; i++) {
+        FnDecl *f = P.fns.a[i];
+        if (!f->is_async) continue;
+        if (f->in_impl) {
+            Diag *d = derr("0101", "type", f->loc, "an `async` function cannot be a trait or impl method");
+            dlabel(d, "`%s` implements a trait", f->name);
+            dhelp(d, "declare it as a plain `fn` and await its task at the call site");
+        }
+        for (int k = 0; k < f->np; k++) {
+            if (f->params[k].ty->kind != TY_REF) continue;
+            Diag *d = derr("0101", "type", f->params[k].loc, "an `async` function cannot take the reference `%s`", f->params[k].name);
+            dlabel(d, "the task may outlive the borrow");
+            dnote(d, f->loc, "`%s` is declared here", f->name);
+            dhelp(d, "pass the value by value, or wait for the task before the value goes out of scope");
+        }
     }
     for (int i = 0; i < P.fns.n; i++) check_fn(P.fns.a[i]);
 }

@@ -218,6 +218,13 @@ static void source_line(int file, int line, int w) {
     fprintf(stderr, "%*d | %.*s\n", w, line, n, tx);
 }
 
+static int text_cols(const char *s, int n) {
+    int c = 0;
+    for (int i = 0; i < n && s[i]; i++)
+        if (((unsigned char)s[i] & 0xC0) != 0x80) c++;
+    return c;
+}
+
 static void snippet(Loc l, const char *label, char mark, int w) {
     const char *tx; int n;
     if (l.file != 0) fprintf(stderr, "%s\n", srcs[l.file].path);
@@ -230,8 +237,11 @@ static void snippet(Loc l, const char *label, char mark, int w) {
     int len = l.len < 1 ? 1 : l.len;
     if (l.col - 1 + len > n) len = n - (l.col - 1);
     if (len < 1) len = 1;
-    fprintf(stderr, "%*s%*s", w + 3, "", l.col - 1, "");
-    for (int i = 0; i < len; i++) fputc(mark, stderr);
+    int pad = text_cols(tx, l.col - 1);
+    int marks = text_cols(tx + (l.col - 1), len);
+    if (marks < 1) marks = 1;
+    fprintf(stderr, "%*s%*s", w + 3, "", pad, "");
+    for (int i = 0; i < marks; i++) fputc(mark, stderr);
     if (label) fprintf(stderr, " %s", label);
     fputc('\n', stderr);
 }

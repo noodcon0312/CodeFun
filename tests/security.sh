@@ -378,5 +378,12 @@ out=$($W run th9.fun --allow=fs_write --max-file=1 2>&1); rc=$?
 t "B77 the file quota holds across threads" "$rc" 101
 t "B77 the quota error is never garbled" "$(printf '%s' "$out" | grep -c 'runtime error: codefun:')" 0
 
+printf 'fn deep(n: int) -> int:\n    if n == 0:\n        return 0\n    return 1 + deep(n - 1)\n\nfn worker(k: int) -> int:\n    return deep(100000000)\n\nfn main():\n    let h = spawn(worker, 0)\n    print(join(h))\n' > th10.fun
+out=$($W run th10.fun --max-stack=100000000 2>&1); rc=$?
+t "B78 a worker that runs out of stack reports it" "$rc" 101
+t "B78 the report says the stack is exhausted" "$(printf '%s' "$out" | grep -c 'stack exhausted')" 1
+printf 'fn deep(n: int) -> int:\n    if n == 0:\n        return 0\n    return deep(n - 1)\n\nfn main():\n    print(deep(19999))\n' > st1.fun
+t "B78 deep recursion still fits the default limit" "$(rc $W run st1.fun)" 0
+
 cd /; rm -rf "$T"
 echo "$pass passed, $fail failed"; [ $fail -eq 0 ]

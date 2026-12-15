@@ -175,6 +175,7 @@ static void usage(void) {
         "options:\n"
         "  --max-mem=MB (512)  --max-stack=FRAMES (20000)  --max-out=MB (64)\n"
         "  --max-cpu=SEC (10)  --max-file=MB (16; 0 = no file writes)\n"
+        "  --workers=N                worker threads for `async` tasks (default: one per core)\n"
         "  --allow=fs_read,fs_write,ffi   grant the permissions the program declares\n"
         "  --link-dir=DIR             extra folder to look for `permit ffi` libraries (repeatable)\n"
         "  --leak-check               check that CodeFun-managed heap memory is released\n"
@@ -198,7 +199,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "codefun: the file comes before the options, e.g. `codefun %s prog.fun %s`\n", cmd, file);
         return 2;
     }
-    int leak = 0, keep = 0, nlinkdirs = 0;
+    int leak = 0, keep = 0, nlinkdirs = 0, workers = 0;
     char *linkdirs[16];
     slashes(argv[2]);
     char *allow = xstrdup("");
@@ -215,10 +216,20 @@ int main(int argc, char **argv) {
             slashes(argv[i]);
             linkdirs[nlinkdirs++] = argv[i] + 11;
         }
+        else if (!strncmp(a, "--workers=", 10)) workers = (int)parse_limit(a + 10);
         else if (!strcmp(a, "--leak-check")) leak = 1;
         else if (!strcmp(a, "--keep-c")) keep = 1;
         else if (!strcmp(a, "-o") && i + 1 < argc) { slashes(argv[++i]); outpath = argv[i]; }
         else { fprintf(stderr, "codefun: unknown option `%s`\n", a); usage(); return 2; }
+    }
+    if (workers != 0 && (workers < 1 || workers > 64)) {
+        fprintf(stderr, "codefun: --workers needs a whole number from 1 to 64\n");
+        return 2;
+    }
+    if (workers > 0) {
+        char buf[8];
+        snprintf(buf, sizeof buf, "%d", workers);
+        setenv("CODEFUN_WORKERS", buf, 1);
     }
     if (lim.memmb < 1 || lim.stack < 1 || lim.outmb < 1 || lim.cpu < 1 || lim.filemb < 0
         || lim.memmb > MAX_LIMIT_MB || lim.outmb > MAX_LIMIT_MB || lim.filemb > MAX_LIMIT_MB) {

@@ -58,7 +58,7 @@ enum {
     T_EOF, T_NEWLINE, T_INDENT, T_DEDENT, T_IDENT, T_INT, T_FLOAT, T_STR, T_LIFETIME,
     K_LET, K_MUT, K_FN, K_IF, K_ELIF, K_ELSE, K_WHILE, K_FOR, K_IN, K_RETURN,
     K_BREAK, K_CONTINUE, K_STRUCT, K_CONST, K_IMPORT, K_PERMIT, K_EXTERN, K_LIST, K_PASS,
-    K_TRUE, K_FALSE, K_AND, K_OR, K_NOT,
+    K_TRUE, K_FALSE, K_AND, K_OR, K_NOT, K_TRAIT, K_IMPL, K_ASYNC, K_AWAIT, K_CHANNEL, K_WHERE,
     P_LP, P_RP, P_LB, P_RB, P_COMMA, P_COLON, P_DOT, P_DOTDOT, P_ARROW,
     P_PLUS, P_MINUS, P_STAR, P_SLASH, P_PCT, P_EQ, P_EQEQ, P_NE, P_LT, P_LE,
     P_GT, P_GE, P_AMP, P_PLUSEQ, P_MINUSEQ, P_STAREQ, P_SLASHEQ, P_PCTEQ, P_SEMI
@@ -76,9 +76,11 @@ typedef struct StructDecl StructDecl;
 typedef struct FnDecl FnDecl;
 typedef struct Var Var;
 typedef struct ConstDecl ConstDecl;
+typedef struct TraitDecl TraitDecl;
+typedef struct ImplDecl ImplDecl;
 
 enum { TY_ERR, TY_UNIT, TY_INT, TY_FLOAT, TY_BOOL, TY_STR, TY_ARRAY, TY_LIST,
-       TY_STRUCT, TY_REF, TY_NAMED, TY_PARAM, TY_APP, TY_HANDLE };
+       TY_STRUCT, TY_REF, TY_NAMED, TY_PARAM, TY_APP, TY_HANDLE, TY_TASK, TY_CHAN };
 struct Type {
     int kind;
     Type *elem;
@@ -94,12 +96,12 @@ struct Type {
 };
 
 enum { E_INT, E_FLOAT, E_BOOL, E_STR, E_IDENT, E_BIN, E_NEG, E_NOT, E_DEREF,
-       E_ADDR, E_CALL, E_FIELD, E_INDEX, E_ARRAY, E_REPEAT, E_LISTNEW };
+       E_ADDR, E_CALL, E_FIELD, E_INDEX, E_ARRAY, E_REPEAT, E_LISTNEW, E_CHANNEW };
 enum { CV_NONE, CV_INT, CV_FLOAT, CV_BOOL };
 enum { B_NONE, B_PRINT, B_LEN, B_PUSH, B_POP, B_CLEAR, B_CLONE, B_TO_STR,
        B_TO_FLOAT, B_TO_INT, B_SQRT, B_ABS, B_FABS, B_MIN, B_MAX, B_WADD,
        B_WSUB, B_WMUL, B_CHAR_AT, B_SUBSTR, B_ASSERT, B_READ_FILE, B_WRITE_FILE,
-       B_SPAWN, B_JOIN };
+       B_SPAWN, B_JOIN, B_AWAIT, B_SEND, B_RECV, B_CLOSE_CHAN, B_SHARE, B_CHAN_NEW, B_SLEEP };
 
 struct Expr {
     int kind;
@@ -175,6 +177,7 @@ struct FnDecl {
     int writes;
     int idx1;
     int is_extern;
+    int is_async;
     unsigned char *cint_param;
     int cint_ret;
     char **tparams;
@@ -184,6 +187,9 @@ struct FnDecl {
     FnDecl *origin;
     Type **targs;
     int ntargs;
+    char **tbounds;
+    int ntbounds;
+    ImplDecl *in_impl;
 };
 struct StructDecl {
     char *name, *key, *mod;
@@ -202,7 +208,27 @@ struct StructDecl {
     StructDecl *generic_origin;
     Type **gtargs;
     int ngtargs;
+    char **tbounds;
+    int ntbounds;
 };
+typedef struct { char *name; Param *params; int np; Type *ret; Loc loc; } TraitMethod;
+struct TraitDecl {
+    char *name, *key, *mod;
+    Loc loc;
+    TraitMethod *methods;
+    int nmeth;
+};
+struct ImplDecl {
+    char *mod;
+    Loc loc;
+    char *trait_name, *trait_key;
+    Type *target;
+    StructDecl *sd;
+    FnDecl **fns;
+    int nfns;
+};
+VEC(TraitVec, TraitDecl *);
+VEC(ImplVec, ImplDecl *);
 struct ConstDecl {
     char *name, *key, *mod;
     Loc loc;
@@ -215,7 +241,7 @@ VEC(StructVec, StructDecl *);
 VEC(ConstVec, ConstDecl *);
 VEC(PermitVec, Permit);
 VEC(ModVec, ModInfo *);
-typedef struct { FnVec fns; StructVec structs; ConstVec consts; PermitVec permits; ModVec mods; } Prog;
+typedef struct { FnVec fns; StructVec structs; ConstVec consts; PermitVec permits; ModVec mods; TraitVec traits; ImplVec impls; } Prog;
 extern Prog P;
 
 typedef struct { int64_t memmb, stack, outmb, cpu, filemb; } Limits;
@@ -240,6 +266,7 @@ int is_place(Expr *e);
 Var *place_root_var(Expr *e);
 char *mkkey(const char *mod, const char *name);
 FnDecl *find_fn(const char *key);
+TraitDecl *find_trait(const char *key);
 const char *builtin_name(int b);
 
 #endif

@@ -6,7 +6,9 @@ static const struct { const char *s; int k; } kws[] = {
     {"return", K_RETURN}, {"break", K_BREAK}, {"continue", K_CONTINUE},
     {"struct", K_STRUCT}, {"const", K_CONST}, {"import", K_IMPORT},
     {"permit", K_PERMIT}, {"extern", K_EXTERN}, {"list", K_LIST}, {"pass", K_PASS}, {"true", K_TRUE},
-    {"false", K_FALSE}, {"and", K_AND}, {"or", K_OR}, {"not", K_NOT}, {NULL, 0}
+    {"false", K_FALSE}, {"and", K_AND}, {"or", K_OR}, {"not", K_NOT},
+    {"trait", K_TRAIT}, {"impl", K_IMPL}, {"async", K_ASYNC}, {"await", K_AWAIT},
+    {"channel", K_CHANNEL}, {"where", K_WHERE}, {NULL, 0}
 };
 
 const char *tok_name(int k) {

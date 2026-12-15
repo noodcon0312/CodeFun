@@ -10,7 +10,7 @@ This document describes the grammar, the types, the ownership rules and what get
 * Blocks use **indentation** (spaces only; tabs are an error). No braces, no semicolons.
 * Files are UTF-8. A leading byte-order mark and Windows line endings are accepted, so an editor that adds them cannot break a program.
 * `#` starts a comment. Newlines inside `()` / `[]` do not end a statement.
-* Keywords (24): `let mut fn if elif else while for in return break continue struct const import permit extern list pass true false and or not`
+* Keywords (30): `let mut fn if elif else while for in return break continue struct const import permit extern list pass true false and or not trait impl async await channel where`
 * A **lifetime** is written `'a`: an apostrophe followed by a name. Lifetimes appear only in brackets (`fn f['a](...)`)
   and in reference types (`&'a str`, `&'a mut int`); see section 13.
 * Literals: `42`, `3.14`, `1e9`, `true`, `"text\n"` (escapes `\n \t \r \0 \\ \"`).
@@ -19,7 +19,7 @@ This document describes the grammar, the types, the ownership rules and what get
 ## 2. Grammar (EBNF)
 
 ```
-program    = { fn | extern | externtype | struct | const | import | permit } ;
+program    = { fn | extern | externtype | struct | trait | impl | const | import | permit } ;
 externtype = "extern" "type" IDENT "=" IDENT NEWLINE ;   (* C handle and its close function *)
 import     = "import" IDENT NEWLINE ;                 (* loads IDENT.fun next to this file *)
 permit     = "permit" IDENT STRING NEWLINE ;          (* fs_read | fs_write | ffi, main file only *)
@@ -28,10 +28,16 @@ eparam     = IDENT ":" etype ;
 etype      = "int" | "float" | "c_int" | "&" "str" | IDENT | "&" IDENT ;
                                              (* IDENT is an `extern type` handle; other named types are rejected *)
 const      = "const" IDENT [":" type] "=" expr NEWLINE ;
-struct     = "struct" IDENT [ tparams ] ":" NEWLINE INDENT { IDENT ":" type NEWLINE } DEDENT ;
-fn         = "fn" IDENT [ tparams ] "(" [ param { "," param } ] ")" ["->" type] ":" block ;
+struct     = "struct" IDENT [ tparams ] [ where ] ":" NEWLINE INDENT { IDENT ":" type NEWLINE } DEDENT ;
+trait      = "trait" IDENT ":" NEWLINE INDENT { methodsig } DEDENT ;
+methodsig  = "fn" IDENT "(" [ param { "," param } ] ")" ["->" type] NEWLINE ;   (* no body, section 15 *)
+impl       = "impl" tname "for" tname ":" NEWLINE INDENT { fn } DEDENT ;
+tname      = IDENT [ "." IDENT ] ;                    (* module-qualified, section 6 *)
+fn         = ["async"] "fn" IDENT [ tparams ] "(" [ param { "," param } ] ")" ["->" type] [ where ] ":" block ;
+where      = "where" IDENT ":" bounds { "," IDENT ":" bounds } ;
+bounds     = trait { "+" trait } ;
 tparams    = "[" tparam { "," tparam } "]" ;           (* type and lifetime parameters, section 12 and 13 *)
-tparam     = IDENT | "'" IDENT ;
+tparam     = IDENT [ ":" tname { "+" tname } ] | "'" IDENT ;   (* trait bounds, section 15 *)
 param      = ["mut"] IDENT ":" type ;
 block      = NEWLINE INDENT { stmt } DEDENT ;
 
@@ -49,12 +55,14 @@ type       = "int" | "float" | "bool" | "str"
            | IDENT [ "." IDENT ]                       (* struct, optionally module-qualified *)
            | IDENT [ "." IDENT ] "[" type { "," type } "]"   (* generic struct, section 12 *)
            | "JoinHandle" "[" type "]"                 (* what `spawn` returns, section 14 *)
+           | "Task" "[" type "]"                       (* what calling an `async fn` returns, section 16 *)
+           | "Channel" "[" type "]"                    (* a handle for one channel, section 17 *)
            | "&" ["'" IDENT] ["mut"] type ;            (* borrow, optionally with a lifetime *)
 
 expr       = or ;  or = and {"or" and} ; and = not {"and" not} ; not = "not" not | cmp ;
 cmp        = add [("=="|"!="|"<"|"<="|">"|">=") add] ; (* no chaining *)
 add        = mul {("+"|"-") mul} ; mul = unary {("*"|"/"|"%") unary} ;
-unary      = "-" unary | "&" ["mut"] unary | "*" unary | postfix ;
+unary      = "-" unary | "&" ["mut"] unary | "*" unary | "await" unary | postfix ;
 postfix    = primary { "(" [args] ")" | "[" expr "]" | "." IDENT } ;
 primary    = INT | FLOAT | STRING | "true" | "false" | IDENT | "(" expr ")"
            | "[" expr {"," expr} "]" | "[" expr ";" expr "]" | "list" "[" type "]" "(" ")" ;
@@ -111,7 +119,8 @@ and constant expressions are checked at compile time. If you want wrapping, ask 
 `print(...)` (space separated, newline) · `len(x)` · `push(&mut l, v)` · `pop(&mut l)` · `clear(&mut l)` ·
 `clone(&x)` · `to_str(x)` (int/float/bool/str → new `str`) · `to_float` · `to_int` · `sqrt` · `abs` · `fabs` · `min` · `max` ·
 `wrap_add` · `wrap_sub` · `wrap_mul` · `char_at(&s, i)` · `substr(&s, a, b)` · `assert(cond)` ·
-`read_file(path)` · `write_file(path, text)` · `spawn(f, args...)` (section 14) · `join(handle)` (section 14).
+`read_file(path)` · `write_file(path, text)` · `spawn(f, args...)` (section 14) · `join(handle)` (section 14) ·
+`channel[T]()` (section 17) · `send(&ch, v)` · `recv(&ch)` · `close(&ch)` · `share(&ch)` · `sleep(ms)` (section 17).
 `s += t` appends; `a + b` concatenates strings (operands are only borrowed).
 
 ### File semantics
@@ -245,6 +254,7 @@ to the C optimiser. The compiler generates the code that frees CodeFun-managed m
 | 0101 | type | mismatched types, bad operands, missing return, invalid struct/array |
 | 0102 | type | unknown name/type/function/module member, duplicate definition, no `main` |
 | 0103 | type | wrong number of function/builtin arguments or struct constructor values |
+| 0104 | trait | unknown trait (or trait in a bound), missing / extra / mismatched method in an `impl`, second implementation of the same pair, a bound the type argument does not satisfy, ambiguous method name, `Self` outside a `trait` or `impl`, trait method without a `&Self` receiver, `impl` for a generic struct |
 | 0201 | ownership | use after move (also "moved in previous loop iteration", "possibly moved") |
 | 0202 | ownership | use of an uninitialised (or possibly uninitialised) variable |
 | 0203 | ownership | move out of borrowed content / index / field |
@@ -274,11 +284,20 @@ the output of `check`, `build` or `emit-c`.
 
 These are deliberate, to keep the checked part of the language small and reliable.
 
-* No closures, enums, traits or recursive structs, and no references stored in data, so a generic type argument can
-  never be a reference.
+* No closures, enums or recursive structs, and no references stored in data, so a generic type argument can never be
+  a reference.
+* Traits are static (section 15): a trait names methods and a bound checks that a type provides them, but a value's type
+  is never a trait, so there are no trait objects, no virtual tables and no dynamic dispatch.
+* There are no combinators over tasks. `async` starts work and `await` waits for it (section 16); there is no
+  `select`, no `join_all` and no cancellation, so a task that is started always runs to the end.
 * Generics are monomorphized: every specialization is checked and compiled on its own, and a generic function that
   asks for a bigger type each time it calls itself stops at 512 specializations.
-* Joining happens at `join` or when the handle goes out of scope; CodeFun never leaves a thread running.
+* Joining happens at `join` or when the handle goes out of scope; CodeFun never leaves a thread running or a task
+  unfinished.
+* A channel is unbounded and symmetric: there is no bounded buffer, no `select`, and no separate sender and receiver
+  type (section 17). There is no shared mutable state and no `static mut`, so two threads meet only through a channel
+  or a `join`.
+* An `async` body cannot be a trait or impl method and a task cannot be stored in a container (section 16).
 * `for x in v` iterates by value, so the elements must be `Copy`.
 * You can't partially move out of a struct. Borrow or `clone` instead.
 * Resource analysis only rejects problems it can prove, so it won't catch everything. The runtime limits stop the rest.
@@ -321,8 +340,11 @@ fn make_list[T](n: int) -> list[T]:
 * Generic code is compiled only where it is used. A generic function nobody calls is not analysed and costs nothing,
   the same way an unused non-generic function costs nothing.
 * Type parameters cannot be compared by name across declarations; each function or struct declares its own.
-* There are no traits or bounds: a generic body must be valid for every type it is specialized with. Operators such as
-  `+` or `>` therefore only work on specializations where both sides really support them.
+* A type parameter may carry a **trait bound**, `fn total[T: Shape](v: &list[T])` (section 15). The bound is what lets
+  the body call the trait's methods, and it is checked for every specialization: a type that does not implement the
+  trait is error `0104`.
+* Without a bound, a generic body must be valid for every type it is specialized with. Operators such as `+` or `>`
+  therefore only work on specializations where both sides really support them.
 
 ## 13. Lifetimes
 
@@ -390,8 +412,212 @@ fn main():
 * Generic functions can be spawned: `spawn(total, 10)` and `spawn(total, 10.0)` are separate specializations.
 * A panic in any thread prints the same `codefun: runtime error: ...` message and exits with code 101, from that thread.
 * A program can have at most 1024 live threads at once; asking for one more is a runtime error (`too many threads at once`).
+* **Scoping.** A thread never outlives the scope that holds its handle: `join` waits for it and dropping the handle
+  waits too. That is what makes `spawn` safe without a `scope` block, and the price is the same one Rust pays there:
+  the thread gets owned values, not references into the caller's frame.
+* Values travel between threads with a channel (section 17) or come back through `join`: there is no global mutable
+  state, and no `static mut`.
 * All the resource limits still apply. The heap counter, the output limit and the file-write counter are shared and
   guarded by a lock, so the totals are program-wide; the call-depth counter is per thread; CPU time is per process.
 * The resource analysis still runs on the thread function and on everything it calls, so a provable endless loop in a
   worker is rejected before the program starts.
 * The runtime needs a thread implementation: `pthread` on Linux and macOS, the Win32 thread API on Windows.
+* `spawn` is the operating-system thread of section 14; for work that should reuse the cores through a small pool,
+  `async` / `await` (section 16) is the cheaper choice.
+
+## 15. Traits
+
+A **trait** names behaviour: the methods a struct can promise to provide. An **impl** supplies the bodies for one struct.
+A **bound** on a type parameter, `[T: Shape]`, lets generic code call those methods and makes the compiler prove, for
+every specialization, that the type really provides them. The same bound can be written after the signature instead,
+`fn total[T](v: &list[T]) -> int where T: Shape:`, which reads better when there are several parameters or when the
+bound names a longer trait path; `where T: Shape + Named, U: Show` gives more than one bound or several parameters in
+one place. A `struct` takes a `where` clause too, and both spellings mean exactly the same thing to the compiler.
+
+```
+trait Shape:
+    fn area(self: &Self) -> float
+    fn name(self: &Self) -> str
+
+struct Square:
+    side: float
+
+struct Rect:
+    w: float
+    h: float
+
+impl Shape for Square:
+    fn area(self: &Square) -> float:
+        return self.side * self.side
+
+    fn name(self: &Square) -> str:
+        return to_str("square")
+
+impl Shape for Rect:
+    fn area(self: &Rect) -> float:
+        return self.w * self.h
+
+    fn name(self: &Rect) -> str:
+        return to_str("rect")
+
+fn total[T: Shape](v: &list[T]) -> float:
+    let mut sum = 0.0
+    let mut i = 0
+    while i < len(v):
+        sum += v[i].area()
+        i += 1
+    return sum
+
+fn main():
+    let mut shapes = list[Square]()
+    push(&mut shapes, Square(2.0))
+    push(&mut shapes, Square(3.0))
+    print(shapes[0].name(), total(&shapes))
+```
+
+* **Declaring.** `trait Name:` is followed by an indented list of signatures, `fn name(self: &Self, ...) -> type`, each
+  ending at the end of its line. A signature has no body: the bodies live in the impls.
+* The first parameter is the receiver, `self: &Self` or `self: &mut Self`. `Self` means "the type that implements the
+  trait" and may be used in the other parameter types and in the return type, so a trait can declare
+  `fn grown(self: &Self, by: int) -> Self` and an impl can write its parameters as `&Self` or spell the struct out;
+  both mean the same type, and the impl has to match the trait exactly. Outside a `trait` or an `impl`, `Self` is
+  error `0104`.
+* **Implementing.** `impl Shape for Square:` holds the methods with bodies. Every method the trait declares must be
+  there exactly once, with the same number of parameters, the same parameter types (`Self` standing for `Square`) and
+  the same return type. A missing method, an extra method or a different signature is error `0104`.
+* An impl may only target a struct declared in the program, and only a non-generic one; primitives, `list[T]`, arrays and
+  `struct Pair[T]` are rejected (wrap them in a plain struct instead). There is exactly one impl per trait and type, and a
+  second one is error `0104`.
+* **Calling.** `x.area()` works when `x` is a `Square`, a `&Square` or a `&mut Square` and the impl exists, and inside
+  generic code when the type parameter's bound names the trait. A plain function with the same name takes priority over a
+  trait method; when two traits give the same struct the same method name the call is ambiguous and is error `0104`.
+* **Bounds.** `[T: Shape]` on a function or on a struct's type parameter. Several traits may be required at once with
+  `+`: `fn describe[T: Shape + Named](v: &T)` can call the methods of both. Bounds are checked where the code is
+  specialized: `total(&list_of_circles)` with no `impl Shape for Circle` is error `0104`, reported at the call and next to
+  the bound it violates, naming the trait that is missing. A name in a bound that is not a trait is error `0104` as well.
+* A bound only unlocks the trait's own methods. Everything else about a type parameter is unchanged, so a body may still
+  compare or copy a `T` only where the specialization supports it (section 12).
+* **Static, not dynamic.** There are no trait objects: a type is always a concrete struct, never "some type that
+  implements `Shape`", and there is no `dyn`. Every method call is resolved at compile time to one impl, and that impl is
+  compiled like any other function — no virtual table, no indirection, no run-time lookup. Traits are a way to write and
+  check generic code, not a run-time abstraction.
+* Methods in an impl are ordinary functions: they obey ownership and borrowing like everything else. A `self: &mut Self`
+  receiver takes a mutable borrow, so there can be only one live view of the value, and a method may call another method
+  of the same type through `self`.
+* A trait may be declared in one module and implemented in another: `impl shapes.Show for shapes.Point:` and
+  `fn render[T: shapes.Show](v: &T)` both name it with the module prefix (section 6).
+* Traits declare signatures only: no default bodies, no associated types, no bounds on the trait itself, and no
+  implementation for a primitive.
+
+## 16. Async tasks
+
+An `async fn` describes work that the executor runs for you. Calling one hands back a `Task[R]` immediately; `await`
+waits for the result. A task runs on a worker thread, so several tasks really run at the same time on different cores.
+
+```
+async fn count_to(n: int) -> int:
+    let mut total = 0
+    let mut i = 0
+    while i < n:
+        total += i
+        i += 1
+    return total
+
+async fn pair(n: int) -> int:
+    let first = count_to(n)          # both tasks start right away
+    let second = count_to(n * 2)
+    return await first + await second
+
+fn main():
+    let a = count_to(1000)
+    let b = count_to(2000)
+    print(await a, await b)
+    print(await pair(10))
+```
+
+* **Starting.** `async fn f(...)` declares a task function. Calling `f(...)` performs the argument checks, copies the
+  arguments into the task and starts it on the executor; the call returns `Task[R]`, where `R` is the declared return
+  type. The body has already begun to run by the time the call returns, so writing two calls in a row gives two tasks
+  that overlap.
+* **Waiting.** `await t` waits for the task, takes its value and consumes the handle (like `join`). Inside a task
+  (`await` in the body of an `async fn`) it does not block the worker thread: the task is parked and the worker picks
+  up other work, so a program with one worker and many nested awaits still finishes. In `main`, in a plain function or
+  in a thread started with `spawn`, `await` blocks that thread until the task is done.
+* **Ownership.** A `Task[R]` is an owned value that lives in a local variable: it cannot be copied (`clone` is error
+  `0101`), cannot be stored in a struct, an array or a list, and cannot be put in a channel. Awaiting it moves it, so a
+  second `await` is error `0201`. Dropping a task without awaiting it waits for it at the end of the scope and throws
+  the value away, so a program never leaves a task running behind it.
+* **What a task may take.** Arguments are copied into the task when it starts, so an `async fn` cannot declare
+  reference parameters: error `0101` (`the task may outlive the borrow`). Pass values, or wait for the task before the
+  value goes out of scope. This is the same rule as for threads (section 14), and it is what keeps two tasks away from
+  the same memory.
+* **Interaction with threads.** A thread started with `spawn` may `await` tasks, and a task may start a thread. The
+  first argument of `spawn` must be a plain function: an `async fn` already runs on the executor, so `spawn` on one is
+  error `0101`.
+* **Declarations.** `async` is not allowed on `main` (error `0101`), on an `extern fn`, or on a trait or impl method
+  (error `0101`). Generic `async` functions work like any other generic function: each specialization is its own task
+  function, and trait bounds are checked when it is specialized.
+* **Workers.** The executor starts one worker thread per core (at most 64) the first time a task is created, and the
+  size never changes after that. `codefun run prog.fun --workers=N` (1 to 64) chooses a different number for one run,
+  and an executable built with `codefun build` reads `CODEFUN_WORKERS` for the same purpose. Asking for fewer workers
+  is always allowed, it just uses fewer cores.
+* **Cost.** A live task costs a 128 KiB stack, counted against the memory limit (`--max-mem`), and at most 4096 tasks
+  can be live at once. Starting a task is cheap but not free: a loop that wants one value does not need one. The call
+  depth limit of section 8 counts frames for the task that is running, and a task that recurses too deeply reports
+  `stack depth limit exceeded`; a task that runs past its stack reports `stack exhausted`. Both end the program with
+  the same message and exit code as any other runtime error.
+* **Portability.** On Linux and macOS tasks are coroutines on top of the operating system's `ucontext` API; on a
+  platform without it CodeFun starts one operating-system thread per task instead, with the same semantics (the
+  `too many threads at once` limit then applies instead of the task limit). A build can also be forced to the thread
+  mode with `-DCODEFUN_NO_FIBERS`.
+* **Panics.** A runtime error in a task prints the usual `codefun: runtime error: ...` message, from that task, and
+  exits with code 101. There is no unwinding and no partial result.
+
+## 17. Channels and sleeping
+
+A channel carries values from one thread or task to another. `channel[T]()` creates one and gives the handle that both
+ends use: `share(&ch)` hands out another handle for the same channel, a handle can be moved into `spawn` or into an
+`async fn` argument, and `send` and `recv` work from any handle.
+
+```
+fn produce(ch: Channel[int], n: int):
+    let mut i = 0
+    while i < n:
+        ch.send(i * i)
+        i += 1
+    ch.close()
+
+fn main():
+    let ch = channel[int]()
+    let worker = spawn(produce, share(&ch), 5)
+    let mut total = 0
+    let mut i = 0
+    while i < 5:
+        total += ch.recv()
+        i += 1
+    join(worker)
+    print(total)
+```
+
+* **Values.** A channel carries one type, written `Channel[T]` in a signature and created with `channel[T]()`. What is
+  sent is moved or copied into the channel and taken out by `recv`, so the value is owned on both sides; a reference
+  cannot cross (`0101`), and neither can a `JoinHandle` or a `Task` (`0101`). Structs, arrays, `list[T]` and `str`
+  values may all be sent.
+* **Operations.** `ch.send(v)` appends a value (never blocks: the queue grows as needed). `ch.recv()` takes the oldest
+  value and waits while the channel is empty and open. `len(ch)` is the number of values waiting, `ch.close()` marks the
+  channel closed, and `share(&ch)` returns another handle. Methods also work as calls: `send(&ch, v)`, `recv(&ch)`.
+* **Waiting without blocking the cores.** `recv` on an empty channel inside a task parks the task instead of holding a
+  worker thread, and a sleeping task does the same, so one worker can keep many tasks alive. In `main` or in a thread
+  started with `spawn` the same calls block the thread.
+* **Ownership.** A `Channel[T]` is an owned handle: it cannot be copied (`clone` is `0101`) and assigning it moves it
+  (`0201` afterwards). `share(&ch)` is how a second owner is made, and each handle drops one reference. A channel lives
+  as long as any handle does, and the values still in the queue are released when the last handle goes.
+* **Ending.** `ch.close()` makes waiting `recv` calls finish with `runtime error: receive on a closed channel` (exit
+  code 101) and later `send` calls fail with `send on a closed channel`. A channel that is dropped without `close` is
+  closed the same way, so a reader never waits forever on a channel nobody can write to.
+* **Sleeping.** `sleep(ms)` waits for that many milliseconds. Inside a task it parks the task, in a thread it blocks the
+  thread, and it costs nothing else: a program with four tasks that each sleep 100 milliseconds finishes in about 100
+  milliseconds on one worker. A negative count is a runtime error.
+* **Cost.** A channel is one allocation plus one node per value in flight, counted against the memory limit. There is no
+  rendezvous and no bounded buffer, so a producer that is much faster than its consumer uses memory; `len(ch)` is the
+  way to see that happening.

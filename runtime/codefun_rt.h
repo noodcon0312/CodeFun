@@ -21,7 +21,12 @@
 #include <pthread.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <fcntl.h>
+#endif
+#if defined(W_POSIX) && !defined(CODEFUN_NO_FIBERS)
+#define W_FIBERS 1
+#include <ucontext.h>
 #endif
 #ifdef _WIN32
 #include <windows.h>
@@ -133,10 +138,27 @@ static void w_thread_detach(w_thread t) {
 }
 #else
 typedef struct { pthread_t t; } w_thread;
+typedef struct { void *(*fn)(void *); void *arg; } w_job;
+static void *w_thr_start(void *p) {
+    w_job j = *(w_job *)p;
+    free(p);
+    static _Thread_local char alt[1 << 16];
+    stack_t ss, old;
+    memset(&ss, 0, sizeof ss);
+    ss.ss_sp = alt; ss.ss_size = sizeof alt;
+    int stacked = sigaltstack(&ss, &old) == 0;
+    void *r = j.fn(j.arg);
+    if (stacked) sigaltstack(&old, NULL);
+    return r;
+}
 static w_thread w_thread_spawn(void *(*fn)(void *), void *arg, int32_t loc) {
     w_thread t;
     w_threads_add(loc);
-    if (pthread_create(&t.t, NULL, fn, arg) != 0) {
+    w_job *j = (w_job *)malloc(sizeof *j);
+    if (!j) { w_threads_done(); w_panic(loc, "out of memory"); }
+    j->fn = fn; j->arg = arg;
+    if (pthread_create(&t.t, NULL, w_thr_start, j) != 0) {
+        free(j);
         w_threads_done();
         w_panic(loc, "cannot create a thread");
     }
@@ -570,6 +592,581 @@ static void w_on_cpu(int sig) {
 }
 static char w_altstack[1 << 16];
 #endif
+
+/* ---- async tasks --------------------------------------------------------- */
+static int64_t w_tasks_live;
+#define W_MAX_TASKS 4096
+#define W_FIBER_STACK ((int64_t)128 << 10)
+
+typedef struct w_task w_task;
+struct w_task {
+    void (*entry)(void *);
+    void *arg;
+    int64_t argsize, ressize;
+    void *res;
+    int done, ended, parked, ready;
+    w_task *waiters, *wnext, *qnext;
+#if defined(W_FIBERS)
+    ucontext_t ctx;
+    char *stack;
+#else
+    w_thread th;
+#endif
+};
+
+static void w_mem_take(int64_t n, int32_t loc) {
+    w_lock();
+    if (n > w_mem_max - w_mem_used) { w_unlock(); w_panic(loc, "memory limit exceeded (limit %lld MB)", (long long)(w_mem_max >> 20)); }
+    w_mem_used += n;
+    if (w_mem_used > w_mem_peak) w_mem_peak = w_mem_used;
+    w_unlock();
+}
+static void w_mem_give(int64_t n) {
+    w_lock();
+    w_mem_used -= n;
+    w_unlock();
+}
+static void w_tasks_add(int32_t loc) {
+    w_lock();
+    if (w_tasks_live >= W_MAX_TASKS) {
+        w_unlock();
+        w_panic(loc, "too many tasks at once (limit %d live tasks)", W_MAX_TASKS);
+    }
+    w_tasks_live++;
+    w_unlock();
+}
+static void w_tasks_done(void) {
+    w_lock();
+    if (w_tasks_live > 0) w_tasks_live--;
+    w_unlock();
+}
+static void w_task_set_result(w_task *t, const void *src, int64_t n, int32_t loc) {
+    if (!t) return;
+    if (n > 0 && src) {
+        void *r = w_alloc(n, loc);
+        memcpy(r, src, (size_t)n);
+        t->res = r;
+    }
+}
+static void w_task_release(w_task *t) {
+    if (!t) return;
+    if (t->res) {
+        w_free(t->res, t->ressize);
+        t->res = NULL;
+    }
+    w_tasks_done();
+    free(t);
+}
+
+#if defined(W_FIBERS)
+static pthread_mutex_t w_sched = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t w_sched_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t w_done_cv = PTHREAD_COND_INITIALIZER;
+static w_task *w_qhead, *w_qtail;
+static int w_booted, w_workers_started;
+static _Thread_local w_task *w_cur;
+static _Thread_local ucontext_t w_workctx;
+
+static void w_qpush(w_task *t) {
+    t->qnext = NULL;
+    if (w_qtail) w_qtail->qnext = t;
+    else w_qhead = t;
+    w_qtail = t;
+    pthread_cond_signal(&w_sched_cv);
+}
+static void w_task_complete(w_task *t) {
+    t->done = 1;
+    while (t->waiters) {
+        w_task *w = t->waiters;
+        t->waiters = w->wnext;
+        w->wnext = NULL;
+        if (w->parked == 2) { w->parked = 0; w_qpush(w); }
+        else w->ready = 1;
+    }
+    pthread_cond_broadcast(&w_done_cv);
+}
+static void w_fiber_entry(void) {
+    w_task *t = w_cur;
+    t->entry(t->arg);
+    if (t->arg) { w_free(t->arg, t->argsize); t->arg = NULL; }
+    t->ended = 1;
+    swapcontext(&t->ctx, &w_workctx);
+}
+static void w_task_run(w_task *t) {
+    w_cur = t;
+    swapcontext(&w_workctx, &t->ctx);
+    w_cur = NULL;
+    pthread_mutex_lock(&w_sched);
+    if (t->ended) {
+        pthread_mutex_unlock(&w_sched);
+        if (t->stack) {
+            long ps = sysconf(_SC_PAGESIZE);
+            if (ps < 1) ps = 4096;
+            munmap(t->stack, (size_t)(W_FIBER_STACK + ps));
+            t->stack = NULL;
+            w_mem_give(W_FIBER_STACK);
+        }
+        pthread_mutex_lock(&w_sched);
+        w_task_complete(t);
+        pthread_mutex_unlock(&w_sched);
+        return;
+    }
+    if (t->parked == 1) {
+        if (t->ready) { t->parked = 0; t->ready = 0; w_qpush(t); }
+        else t->parked = 2;
+    }
+    pthread_mutex_unlock(&w_sched);
+}
+static void *w_worker_main(void *unused) {
+    (void)unused;
+    static _Thread_local char alt[1 << 16];
+    stack_t ss, old;
+    memset(&ss, 0, sizeof ss);
+    ss.ss_sp = alt;
+    ss.ss_size = sizeof alt;
+    int stacked = sigaltstack(&ss, &old) == 0;
+    for (;;) {
+        pthread_mutex_lock(&w_sched);
+        w_task *t = w_qhead;
+        if (!t) {
+            pthread_cond_wait(&w_sched_cv, &w_sched);
+            pthread_mutex_unlock(&w_sched);
+            continue;
+        }
+        w_qhead = t->qnext;
+        if (!w_qhead) w_qtail = NULL;
+        t->qnext = NULL;
+        pthread_mutex_unlock(&w_sched);
+        w_task_run(t);
+    }
+    if (stacked) sigaltstack(&old, NULL);
+    return NULL;
+}
+static void w_task_boot(int32_t loc) {
+    long n = 0, i;
+    const char *e;
+    w_lock();
+    if (w_booted) { w_unlock(); return; }
+    w_booted = 1;
+    w_unlock();
+    e = getenv("CODEFUN_WORKERS");
+    if (e && *e) n = strtol(e, NULL, 10);
+    if (n <= 0) n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 1;
+    if (n > 64) n = 64;
+    for (i = 0; i < n; i++) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, w_worker_main, NULL) != 0) break;
+        pthread_detach(th);
+        w_workers_started++;
+    }
+    if (w_workers_started == 0) w_panic(loc, "cannot start a worker thread");
+}
+static w_task *w_task_new(void (*entry)(void *), void *arg, int64_t argsize, int64_t ressize, int32_t loc) {
+    long ps;
+    size_t total;
+    char *st;
+    w_task *t;
+    w_task_boot(loc);
+    w_tasks_add(loc);
+    t = (w_task *)calloc(1, sizeof *t);
+    if (!t) { w_tasks_done(); w_panic(loc, "out of memory"); }
+    t->entry = entry;
+    t->arg = arg;
+    t->argsize = argsize;
+    t->ressize = ressize;
+    w_mem_take(W_FIBER_STACK, loc);
+    ps = sysconf(_SC_PAGESIZE);
+    if (ps < 1) ps = 4096;
+    total = (size_t)W_FIBER_STACK + (size_t)ps;
+    st = (char *)mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (st == MAP_FAILED) { w_mem_give(W_FIBER_STACK); w_tasks_done(); free(t); w_panic(loc, "out of memory"); }
+    if (mprotect(st, (size_t)ps, PROT_NONE) != 0) {
+        munmap(st, total);
+        w_mem_give(W_FIBER_STACK);
+        w_tasks_done();
+        free(t);
+        w_panic(loc, "cannot protect a task stack");
+    }
+    t->stack = st;
+    /* the argument block starts with the task pointer, so the body can store its result */
+    if (arg && argsize >= (int64_t)sizeof(w_task *)) *(w_task **)arg = t;
+    if (getcontext(&t->ctx) != 0) {
+        munmap(st, total);
+        w_mem_give(W_FIBER_STACK);
+        w_tasks_done();
+        free(t);
+        w_panic(loc, "cannot create a task context");
+    }
+    t->ctx.uc_stack.ss_sp = st + ps;
+    t->ctx.uc_stack.ss_size = (size_t)W_FIBER_STACK;
+    t->ctx.uc_link = NULL;
+    makecontext(&t->ctx, w_fiber_entry, 0);
+    pthread_mutex_lock(&w_sched);
+    w_qpush(t);
+    pthread_mutex_unlock(&w_sched);
+    return t;
+}
+static void w_task_wait(w_task *t, int32_t loc) {
+    (void)loc;
+    for (;;) {
+        pthread_mutex_lock(&w_sched);
+        if (t->done) { pthread_mutex_unlock(&w_sched); return; }
+        if (w_cur) {
+            w_task *me = w_cur;
+            me->parked = 1;
+            me->ready = 0;
+            me->wnext = t->waiters;
+            t->waiters = me;
+            pthread_mutex_unlock(&w_sched);
+            swapcontext(&me->ctx, &w_workctx);
+            continue;
+        }
+        pthread_cond_wait(&w_done_cv, &w_sched);
+        pthread_mutex_unlock(&w_sched);
+    }
+}
+#else
+static void *w_task_tramp(void *p) {
+    w_task *t = (w_task *)p;
+    t->entry(t->arg);
+    if (t->arg) { w_free(t->arg, t->argsize); t->arg = NULL; }
+    return NULL;
+}
+static w_task *w_task_new(void (*entry)(void *), void *arg, int64_t argsize, int64_t ressize, int32_t loc) {
+    w_task *t;
+    w_tasks_add(loc);
+    t = (w_task *)calloc(1, sizeof *t);
+    if (!t) { w_tasks_done(); w_panic(loc, "out of memory"); }
+    t->entry = entry;
+    t->arg = arg;
+    t->argsize = argsize;
+    t->ressize = ressize;
+    if (arg && argsize >= (int64_t)sizeof(w_task *)) *(w_task **)arg = t;
+    t->th = w_thread_spawn(w_task_tramp, t, loc);
+    return t;
+}
+static void w_task_wait(w_task *t, int32_t loc) {
+    if (t->done) return;
+    t->done = 1;
+    w_thread_join(t->th, loc);
+}
+#endif
+
+static void w_task_await(w_task *t, void *dst, int64_t n, int32_t loc) {
+    if (!t) w_panic(loc, "this task was already awaited");
+    w_task_wait(t, loc);
+    if (dst) {
+        if (t->ressize != n || !t->res) w_panic(loc, "a task result does not match the type it is awaited as");
+        memcpy(dst, t->res, (size_t)n);
+    }
+    w_task_release(t);
+}
+static void w_task_drop(w_task *t) {
+    if (!t) return;
+    w_task_wait(t, 0);
+    w_task_release(t);
+}
+/* ---- end of async tasks -------------------------------------------------- */
+
+/* ---- channels ------------------------------------------------------------ */
+typedef struct w_chan_node {
+    struct w_chan_node *next;
+    int64_t n;
+    char data[1];
+} w_chan_node;
+typedef struct {
+    int refs;
+    int closed;
+    int64_t len;
+    w_chan_node *head, *tail;
+    w_task *waiters;
+#ifdef _WIN32
+    CRITICAL_SECTION mu;
+    CONDITION_VARIABLE cv;
+#else
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+#endif
+} w_chan;
+
+static void w_chan_lock_init(w_chan *c) {
+#ifdef _WIN32
+    InitializeCriticalSection(&c->mu);
+    InitializeConditionVariable(&c->cv);
+#else
+    pthread_mutex_init(&c->mu, NULL);
+    pthread_cond_init(&c->cv, NULL);
+#endif
+}
+static void w_chan_lock(w_chan *c) {
+#ifdef _WIN32
+    EnterCriticalSection(&c->mu);
+#else
+    pthread_mutex_lock(&c->mu);
+#endif
+}
+static void w_chan_unlock(w_chan *c) {
+#ifdef _WIN32
+    LeaveCriticalSection(&c->mu);
+#else
+    pthread_mutex_unlock(&c->mu);
+#endif
+}
+static int w_chan_wait(w_chan *c) {
+#ifdef _WIN32
+    return SleepConditionVariableCS(&c->cv, &c->mu, INFINITE) != 0;
+#else
+    return pthread_cond_wait(&c->cv, &c->mu) == 0;
+#endif
+}
+static void w_chan_wake(w_chan *c) {
+#ifdef _WIN32
+    WakeAllConditionVariable(&c->cv);
+#else
+    pthread_cond_broadcast(&c->cv);
+#endif
+}
+
+#ifdef W_FIBERS
+/* a task that waits for a value is parked, not blocked, so the worker keeps running */
+static void w_chan_wake_tasks(w_chan *c) {
+    w_task *w;
+    if (!c->waiters) return;
+    pthread_mutex_lock(&w_sched);
+    while ((w = c->waiters) != NULL) {
+        c->waiters = w->wnext;
+        w->wnext = NULL;
+        if (w->parked == 2) { w->parked = 0; w_qpush(w); }
+        else w->ready = 1;
+    }
+    pthread_mutex_unlock(&w_sched);
+}
+#else
+static void w_chan_wake_tasks(w_chan *c) { (void)c; }
+#endif
+
+static w_chan *w_chan_new(void) {
+    w_chan *c = (w_chan *)calloc(1, sizeof *c);
+    if (!c) w_panic(0, "out of memory");
+    c->refs = 1;
+    w_chan_lock_init(c);
+    return c;
+}
+static void w_chan_share(w_chan *c) {
+    w_chan_lock(c);
+    c->refs++;
+    w_chan_unlock(c);
+}
+static void w_chan_drop(w_chan *c) {
+    int last;
+    w_chan_node *n, *next;
+    if (!c) return;
+    w_chan_lock(c);
+    last = --c->refs <= 0;
+    if (!last) {
+        w_chan_unlock(c);
+        return;
+    }
+    n = c->head;
+    c->head = c->tail = NULL;
+    c->len = 0;
+    c->closed = 1;
+    w_chan_wake(c);
+    w_chan_wake_tasks(c);
+    w_chan_unlock(c);
+    while (n) {
+        next = n->next;
+        w_free(n, (int64_t)sizeof *n + n->n);
+        n = next;
+    }
+#ifndef _WIN32
+    pthread_cond_destroy(&c->cv);
+    pthread_mutex_destroy(&c->mu);
+#endif
+    free(c);
+}
+static void w_chan_send(w_chan *c, const void *v, int64_t n, int32_t loc) {
+    w_chan_node *node;
+    if (!c) w_panic(loc, "send on a channel that is gone");
+    w_chan_lock(c);
+    if (c->closed) {
+        w_chan_unlock(c);
+        w_panic(loc, "send on a closed channel");
+    }
+    w_chan_unlock(c);
+    node = (w_chan_node *)w_alloc((int64_t)sizeof *node + n, loc);
+    node->next = NULL;
+    node->n = n;
+    if (n > 0) memcpy(node->data, v, (size_t)n);
+    w_chan_lock(c);
+    if (c->closed) {
+        w_chan_unlock(c);
+        w_free(node, (int64_t)sizeof *node + n);
+        w_panic(loc, "send on a closed channel");
+    }
+    if (c->tail) c->tail->next = node;
+    else c->head = node;
+    c->tail = node;
+    c->len++;
+    w_chan_wake(c);
+    w_chan_wake_tasks(c);
+    w_chan_unlock(c);
+}
+static void w_chan_recv(w_chan *c, void *dst, int64_t n, int32_t loc) {
+    w_chan_node *node;
+    if (!c) w_panic(loc, "receive on a channel that is gone");
+    w_chan_lock(c);
+    while (!c->head && !c->closed) {
+#ifdef W_FIBERS
+        if (w_cur) {
+            w_task *me = w_cur;
+            me->parked = 1;
+            me->ready = 0;
+            me->wnext = c->waiters;
+            c->waiters = me;
+            w_chan_unlock(c);
+            swapcontext(&me->ctx, &w_workctx);
+            w_chan_lock(c);
+            continue;
+        }
+#endif
+        if (!w_chan_wait(c)) { w_chan_unlock(c); w_panic(loc, "cannot wait for a value"); }
+    }
+    node = c->head;
+    if (!node) {
+        w_chan_unlock(c);
+        w_panic(loc, "receive on a closed channel");
+    }
+    c->head = node->next;
+    if (!c->head) c->tail = NULL;
+    c->len--;
+    w_chan_unlock(c);
+    if (dst) {
+        if (node->n != n) w_panic(loc, "a channel value does not match the type it is received as");
+        memcpy(dst, node->data, (size_t)n);
+    }
+    w_free(node, (int64_t)sizeof *node + node->n);
+}
+static int64_t w_chan_len(w_chan *c) {
+    int64_t n;
+    if (!c) return 0;
+    w_chan_lock(c);
+    n = c->len;
+    w_chan_unlock(c);
+    return n;
+}
+static void w_chan_close(w_chan *c) {
+    if (!c) return;
+    w_chan_lock(c);
+    c->closed = 1;
+    w_chan_wake(c);
+    w_chan_wake_tasks(c);
+    w_chan_unlock(c);
+}
+/* ---- end of channels ----------------------------------------------------- */
+/* ---- sleeping ------------------------------------------------------------ */
+#ifdef W_FIBERS
+typedef struct w_timer {
+    struct w_timer *next;
+    w_task *t;
+    int64_t at;         /* absolute deadline, nanoseconds since the epoch */
+    int64_t id;
+} w_timer;
+static pthread_mutex_t w_tm_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t w_tm_cv = PTHREAD_COND_INITIALIZER;
+static pthread_once_t w_tm_once = PTHREAD_ONCE_INIT;
+static w_timer *w_tm_head;
+static int64_t w_tm_ids;
+static int64_t w_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+static void *w_timer_main(void *arg) {
+    w_timer *tm;
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&w_tm_mu);
+        while (!w_tm_head) pthread_cond_wait(&w_tm_cv, &w_tm_mu);
+        for (;;) {
+            int64_t now = w_now_ns();
+            struct timespec ts;
+            tm = w_tm_head;
+            if (tm->at > now) {
+                ts.tv_sec = (time_t)(tm->at / 1000000000);
+                ts.tv_nsec = (long)(tm->at % 1000000000);
+                pthread_cond_timedwait(&w_tm_cv, &w_tm_mu, &ts);
+                continue;
+            }
+            w_tm_head = tm->next;
+            pthread_mutex_unlock(&w_tm_mu);
+            pthread_mutex_lock(&w_sched);
+            if (tm->t->parked == 2) { tm->t->parked = 0; w_qpush(tm->t); }
+            else tm->t->ready = 1;
+            pthread_mutex_unlock(&w_sched);
+            free(tm);
+            pthread_mutex_lock(&w_tm_mu);
+            if (!w_tm_head) break;
+        }
+        pthread_mutex_unlock(&w_tm_mu);
+    }
+    return NULL;
+}
+static void w_timer_start(void) {
+    pthread_t th;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, (size_t)128 * 1024);
+    if (pthread_create(&th, &a, w_timer_main, NULL) == 0) pthread_detach(th);
+    pthread_attr_destroy(&a);
+}
+#endif
+static void w_sleep(int64_t ms, int32_t loc) {
+    if (ms < 0) w_panic(loc, "sleep needs a count of milliseconds that is not negative");
+#ifdef W_FIBERS
+    {
+        w_timer *tm;
+        if (w_cur) {
+            w_task *me = w_cur;
+            tm = (w_timer *)calloc(1, sizeof *tm);
+            if (!tm) w_panic(loc, "out of memory");
+            tm->t = me;
+            tm->at = w_now_ns() + ms * 1000000;
+            tm->id = ++w_tm_ids;
+            pthread_once(&w_tm_once, w_timer_start);
+            pthread_mutex_lock(&w_sched);
+            me->parked = 1;
+            me->ready = 0;
+            pthread_mutex_unlock(&w_sched);
+            pthread_mutex_lock(&w_tm_mu);
+            {
+                w_timer **p = &w_tm_head;
+                while (*p && ((*p)->at < tm->at || ((*p)->at == tm->at && (*p)->id < tm->id))) p = &(*p)->next;
+                tm->next = *p;
+                *p = tm;
+            }
+            pthread_cond_broadcast(&w_tm_cv);
+            pthread_mutex_unlock(&w_tm_mu);
+            swapcontext(&me->ctx, &w_workctx);
+            return;
+        }
+    }
+#endif
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    {
+        struct timespec ts;
+        ts.tv_sec = (time_t)(ms / 1000);
+        ts.tv_nsec = (long)((ms % 1000) * 1000000);
+        while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+    }
+#endif
+}
+/* ---- end of sleeping ----------------------------------------------------- */
+
 
 static void w_init(int64_t memmb, int64_t depth, int64_t outmb, int64_t cpu, int64_t filemb, const char *const *files) {
     w_mem_max = memmb << 20; w_depth_max = depth; w_out_max = outmb << 20; w_file_max = filemb << 20;

@@ -120,6 +120,7 @@ static Type *parse_type_inner(void) {
             char *n2 = expect_ident();
             full = xfmt("%s.%s", n, n2);
         } else {
+            if (!strcmp(n, "Self")) { Type *t = mkt(TY_NAMED, l); t->name = "Self"; return t; }
             if (!strcmp(n, "int")) return mkt(TY_INT, l);
             if (!strcmp(n, "float")) return mkt(TY_FLOAT, l);
             if (!strcmp(n, "bool")) return mkt(TY_BOOL, l);
@@ -187,6 +188,17 @@ static Expr *parse_primary(void) {
         while (accept(P_COMMA)) { if (at(P_RB)) break; vpush(v, parse_expr()); }
         expect(P_RB);
         e->args = v.a; e->nargs = v.n;
+        return fin(e);
+    }
+    case K_CHANNEL: {
+        adv();
+        Expr *e = mke(E_CHANNEW, l);
+        Type *ct2 = mkt(TY_CHAN, l);
+        expect(P_LB);
+        ct2->elem = parse_type();
+        expect(P_RB);
+        expect(P_LP); expect(P_RP);
+        e->tref = ct2;
         return fin(e);
     }
     case K_LIST: {
@@ -314,6 +326,17 @@ static Expr *parse_unary_inner(void) {
         Expr *e = mke(E_DEREF, t->loc);
         e->a = parse_unary();
         return fin(e);
+    }
+    if (t->k == K_AWAIT) {
+        adv();
+        Expr *f = mke(E_IDENT, t->loc);
+        f->name = "await";
+        Expr *c = mke(E_CALL, t->loc);
+        c->a = f;
+        c->args = xalloc(sizeof(Expr *));
+        c->args[0] = parse_unary();
+        c->nargs = 1;
+        return fin(c);
     }
     return parse_postfix();
 }
@@ -511,9 +534,10 @@ static Block *parse_block(void) {
     return b;
 }
 
-static void parse_bracket_params(char ***tps, int *ntps, char ***lps, int *nlps) {
+static void parse_bracket_params(char ***tps, int *ntps, char ***lps, int *nlps, char ***bps, int *nbps) {
     VEC_OF(char *) tv = {0};
     VEC_OF(char *) lv = {0};
+    VEC_OF(char *) bv = {0};
     if (accept(P_LB)) {
         if (!at(P_RB)) {
             for (;;) {
@@ -522,6 +546,26 @@ static void parse_bracket_params(char ***tps, int *ntps, char ***lps, int *nlps)
                 } else if (at(T_IDENT)) {
                     char *n = adv()->s;
                     vpush(tv, mkkey(mod0, n));
+                    char *bound = NULL;
+                    if (accept(P_COLON)) {
+                        if (!at(T_IDENT)) perr(cur()->loc, "write a bound like `[T: Trait]`", "expected a trait name, found %s", tdesc(cur()));
+                        char *m = mod0, *bn = adv()->s;
+                        if (accept(P_DOT)) {
+                            if (!at(T_IDENT)) perr(cur()->loc, "write a bound like `[T: module.Trait]`", "expected a trait name after `.`, found %s", tdesc(cur()));
+                            m = bn; bn = adv()->s;
+                        }
+                        bound = mkkey(m, bn);
+                        while (accept(P_PLUS)) {
+                            if (!at(T_IDENT)) perr(cur()->loc, "write a bound like `[T: Trait]`", "expected a trait name after `+`, found %s", tdesc(cur()));
+                            char *m2 = mod0, *bn2 = adv()->s;
+                            if (accept(P_DOT)) {
+                                if (!at(T_IDENT)) perr(cur()->loc, "write a bound like `[T: module.Trait]`", "expected a trait name after `.`, found %s", tdesc(cur()));
+                                m2 = bn2; bn2 = adv()->s;
+                            }
+                            bound = xfmt("%s+%s", bound, mkkey(m2, bn2));
+                        }
+                    }
+                    vpush(bv, bound);
                 } else {
                     perr(cur()->loc, NULL, "expected a type or lifetime parameter, found %s", tdesc(cur()));
                 }
@@ -532,15 +576,61 @@ static void parse_bracket_params(char ***tps, int *ntps, char ***lps, int *nlps)
     }
     *tps = tv.a; *ntps = tv.n;
     *lps = lv.a; *nlps = lv.n;
+    *bps = bv.a; *nbps = bv.n;
 }
 
-static void parse_fn(int ext) {
+static char *parse_bound_list(void) {
+    char *bound;
+    if (!at(T_IDENT)) perr(cur()->loc, "write a bound like `where T: Trait`", "expected a trait name, found %s", tdesc(cur()));
+    {
+        char *m = mod0, *bn = adv()->s;
+        if (accept(P_DOT)) {
+            if (!at(T_IDENT)) perr(cur()->loc, "write a bound like `where T: module.Trait`", "expected a trait name after `.`, found %s", tdesc(cur()));
+            m = bn; bn = adv()->s;
+        }
+        bound = mkkey(m, bn);
+    }
+    while (accept(P_PLUS)) bound = xfmt("%s+%s", bound, parse_bound_list());
+    return bound;
+}
+
+static void parse_where(char ***bps, int *nbps, char **tps, int ntps) {
+    if (!accept(K_WHERE)) return;
+    for (;;) {
+        Token *nm = expect(T_IDENT);
+        int idx = -1, i;
+        for (i = 0; i < ntps; i++) if (!strcmp(tps[i], mkkey(mod0, nm->s))) idx = i;
+        if (idx < 0) {
+            perr(nm->loc, ntps ? "the type parameters are the ones in the brackets after the name" : "declare it first, like `fn f[T]`",
+                 "`%s` is not a type parameter of this declaration", nm->s);
+            idx = 0;
+        }
+        expect(P_COLON);
+        {
+            char *b = parse_bound_list();
+            if (idx < *nbps) {
+                char *old = (*bps)[idx];
+                (*bps)[idx] = old ? xfmt("%s+%s", old, b) : b;
+            }
+        }
+        if (!accept(P_COMMA)) break;
+    }
+}
+
+static FnDecl *parse_fn(int ext) {
+    int is_async = 0;
+    if (at(K_ASYNC)) {
+        if (ext) perr(cur()->loc, "an `extern fn` cannot be `async`", "`async` is not allowed here");
+        is_async = 1;
+        adv();
+    }
     adv();
     Token *nm = expect(T_IDENT);
     FnDecl *f = xalloc(sizeof(FnDecl));
     f->name = nm->s; f->loc = nm->loc; f->mod = mod0; f->key = mkkey(mod0, nm->s);
     f->modi = mod_index();
-    parse_bracket_params(&f->tparams, &f->ntparams, &f->ltparams, &f->nltparams);
+    f->is_async = is_async;
+    parse_bracket_params(&f->tparams, &f->ntparams, &f->ltparams, &f->nltparams, &f->tbounds, &f->ntbounds);
     expect(P_LP);
     VEC_OF(Param) ps = {0};
     VEC_OF(unsigned char) cints = {0};
@@ -568,12 +658,14 @@ static void parse_fn(int ext) {
         }
         expect(T_NEWLINE);
         vpush(P.fns, f);
-        return;
+        return f;
     }
     if (accept(P_ARROW)) f->ret = parse_type();
+    parse_where(&f->tbounds, &f->ntbounds, f->tparams, f->ntparams);
     expect(P_COLON);
     f->body = parse_block();
     vpush(P.fns, f);
+    return f;
 }
 
 static void parse_struct(void) {
@@ -581,7 +673,8 @@ static void parse_struct(void) {
     Token *nm = expect(T_IDENT);
     StructDecl *s = xalloc(sizeof(StructDecl));
     s->name = nm->s; s->loc = nm->loc; s->mod = mod0; s->key = mkkey(mod0, nm->s); s->copy = -1;
-    parse_bracket_params(&s->tparams, &s->ntparams, &s->ltparams, &s->nltparams);
+    parse_bracket_params(&s->tparams, &s->ntparams, &s->ltparams, &s->nltparams, &s->tbounds, &s->ntbounds);
+    parse_where(&s->tbounds, &s->ntbounds, s->tparams, s->ntparams);
     expect(P_COLON);
     expect(T_NEWLINE);
     if (!at(T_INDENT)) perr(cur()->loc, "declare fields like `x: int`", "expected an indented list of fields");
@@ -600,6 +693,91 @@ static void parse_struct(void) {
     st->sd = s;
     s->ty = st;
     vpush(P.structs, s);
+}
+
+static void parse_trait(void) {
+    adv();
+    Token *nm = expect(T_IDENT);
+    TraitDecl *tr = xalloc(sizeof(TraitDecl));
+    tr->name = nm->s; tr->loc = nm->loc; tr->mod = mod0; tr->key = mkkey(mod0, nm->s);
+    expect(P_COLON);
+    expect(T_NEWLINE);
+    if (!at(T_INDENT)) perr(cur()->loc, "declare methods like `fn area(self: &Self) -> float`", "expected an indented list of methods");
+    adv();
+    VEC_OF(TraitMethod) ms = {0};
+    while (!at(T_DEDENT) && !at(T_EOF)) {
+        if (!at(K_FN)) perr(cur()->loc, "a trait only declares methods: `fn name(self: &Self) -> type`", "expected `fn`, found %s", tdesc(cur()));
+        adv();
+        Token *mn = expect(T_IDENT);
+        TraitMethod m; memset(&m, 0, sizeof m);
+        m.name = mn->s; m.loc = mn->loc;
+        expect(P_LP);
+        VEC_OF(Param) ps = {0};
+        while (!at(P_RP)) {
+            Param pm; memset(&pm, 0, sizeof pm);
+            pm.mut = accept(K_MUT);
+            Token *pn = expect(T_IDENT);
+            pm.name = pn->s; pm.loc = pn->loc;
+            expect(P_COLON);
+            pm.ty = parse_type();
+            vpush(ps, pm);
+            if (!accept(P_COMMA)) break;
+        }
+        expect(P_RP);
+        if (accept(P_ARROW)) m.ret = parse_type();
+        expect(T_NEWLINE);
+        m.params = ps.a; m.np = ps.n;
+        vpush(ms, m);
+    }
+    expect(T_DEDENT);
+    tr->methods = ms.a; tr->nmeth = ms.n;
+    vpush(P.traits, tr);
+}
+
+static char *type_tag(Type *t) {
+    if (!t) return "";
+    if (t->kind == TY_NAMED) return t->name;
+    if (t->kind == TY_APP) return xfmt("%s_%d", t->name, t->ntargs);
+    if (t->kind == TY_INT) return "int";
+    if (t->kind == TY_FLOAT) return "float";
+    if (t->kind == TY_BOOL) return "bool";
+    if (t->kind == TY_STR) return "str";
+    return "type";
+}
+
+static void parse_impl(void) {
+    adv();
+    Token *tn = expect(T_IDENT);
+    char *trm = mod0, *trn = tn->s;
+    if (accept(P_DOT)) {
+        if (!at(T_IDENT)) perr(cur()->loc, "write `impl module.Trait for Type:`", "expected a trait name after `.`, found %s", tdesc(cur()));
+        trm = tn->s; trn = adv()->s;
+    }
+    if (!at(K_FOR)) perr(cur()->loc, "write `impl Trait for Type:`", "expected `for`, found %s", tdesc(cur()));
+    adv();
+    Type *target = parse_type();
+    expect(P_COLON);
+    expect(T_NEWLINE);
+    if (!at(T_INDENT)) perr(cur()->loc, "write the methods the trait declares, with bodies", "expected an indented list of methods");
+    adv();
+    ImplDecl *im = xalloc(sizeof(ImplDecl));
+    im->loc = tn->loc; im->mod = mod0; im->trait_name = trn; im->trait_key = mkkey(trm, trn);
+    im->target = target;
+    VEC_OF(FnDecl *) fns = {0};
+    while (!at(T_DEDENT) && !at(T_EOF)) {
+        if (!at(K_FN) && !at(K_ASYNC)) perr(cur()->loc, "an impl block holds the trait methods with bodies", "expected `fn`, found `%s`", tdesc(cur()));
+        vpush(fns, parse_fn(0));
+    }
+    expect(T_DEDENT);
+    im->fns = fns.a; im->nfns = fns.n;
+    char *tag = type_tag(target);
+    int block = P.impls.n;
+    for (int i = 0; i < im->nfns; i++) {
+        FnDecl *f = im->fns[i];
+        f->in_impl = im;
+        f->key = xfmt("%s#%s#%s#%d#%d", im->trait_key, f->name, tag, block, i);
+    }
+    vpush(P.impls, im);
 }
 
 #if defined(__GNUC__)
@@ -629,7 +807,10 @@ static void parse_toplevel(void) {
             if (!at(K_FN)) perr(cur()->loc, "declare a C function like `extern fn sqrt(x: float) -> float`", "expected `fn` after `extern`, found %s", tdesc(cur()));
             parse_fn(1);
             break;
+        case K_ASYNC: parse_fn(0); break;
         case K_STRUCT: parse_struct(); break;
+        case K_TRAIT: parse_trait(); break;
+        case K_IMPL: parse_impl(); break;
         case K_CONST: {
             adv();
             ConstDecl *c = xalloc(sizeof(ConstDecl));
@@ -677,7 +858,7 @@ static void parse_toplevel(void) {
             perr(t->loc, NULL, "unexpected indentation");
             break;
         default:
-            perr(t->loc, "top level code must be `fn`, `extern fn`, `struct`, `const`, `import` or `permit`",
+            perr(t->loc, "top level code must be `fn`, `extern fn`, `struct`, `trait`, `impl`, `const`, `import` or `permit`",
                  "expected a declaration, found %s", tdesc(t));
         }
         while (at(T_NEWLINE)) adv();

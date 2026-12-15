@@ -339,6 +339,7 @@ static int implicit_borrow_arg(Expr *call, int i) {
     switch (call->builtin) {
     case B_PRINT: case B_LEN: case B_CLONE: case B_READ_FILE: case B_WRITE_FILE: return 1;
     case B_CHAR_AT: case B_SUBSTR: return i == 0;
+    case B_SEND: case B_RECV: case B_CLOSE_CHAN: case B_SHARE: return i == 0;
     default: return 0;
     }
 }

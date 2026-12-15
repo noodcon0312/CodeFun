@@ -36,10 +36,13 @@ make
 
 **Safety-focused, with static and runtime checks.** For code that stays within CodeFun, the compiler analyses every function, even ones you never call, and rejects use-after-move, dangling references, borrow conflicts and many provable infinite loops. Runtime checks cover bounds and integer overflow; resource limits add another layer. File access needs a `permit` in the code *and* an `--allow` flag from you. Calling C is an explicit trust boundary: C can bypass CodeFun's memory, file and output controls and can corrupt the process.
 
-**Generics and threads, without a runtime cost.** Structs and functions take type parameters, and the compiler emits one
-checked copy per concrete type. `spawn(f, ...)` starts a function on a new thread and returns a `JoinHandle[T]`; only owned
-values cross the boundary, so there are no data races to guard against. Lifetimes are checked at the few places a
-reference is returned, then erased.
+**Generics, traits, threads and async tasks, without a runtime cost.** Structs and functions take type parameters, and
+the compiler emits one checked copy per concrete type. A trait declares methods and `impl Name for Type:` provides them,
+so generic code can call them as soon as the type parameter carries a bound, `fn total[T: Shape](v: &list[T])`.
+Everything is resolved when the code is specialized: no virtual tables, no dynamic dispatch. `spawn(f, ...)` starts a
+function on a new thread and returns a `JoinHandle[T]`, and `async fn` plus `await` runs work on a pool of worker
+threads, one per core, so tasks really overlap; only owned values cross the boundary, so there are no data races to
+guard against. Lifetimes are checked at the few places a reference is returned, then erased.
 
 **Fast, because it becomes C.** CodeFun generates C11 and builds it with `-O3`. Bounds checks are dropped where the compiler can prove they aren't needed, and unused functions never reach the binary.
 
@@ -54,11 +57,11 @@ reference is returned, then erased.
 
 **Different**
 
-- CodeFun uses Python-like syntax and has a smaller, simpler language surface, so there is less to learn. **Trade-off:** it does not have traits, enums or closures.
+- CodeFun uses Python-like syntax and has a smaller, simpler language surface, so there is less to learn. **Trade-off:** it does not have enums or closures, and its traits are static: a value's type is never a trait, so there are no trait objects and no dynamic dispatch.
 - CodeFun has built-in file permissions and runtime resource limits. File access requires both a source-level `permit` and a user-provided `--allow`; these controls do not sandbox C code called through FFI.
 - CodeFun checks integer overflow at runtime. This favors predictable failure over wrapping arithmetic; use `wrap_add`, `wrap_sub` or `wrap_mul` when wraparound is intended.
 - CodeFun references cannot be stored inside structs or lists, so lifetimes are only needed where a function returns one of its own reference parameters (they are elided when there is only one).
-- CodeFun has generics (monomorphized, no bounds) and threads (`spawn` / `join`, owned arguments only) built into the language.
+- CodeFun has monomorphized generics with static trait bounds (`trait`, `impl`, `[T: Trait]`), threads (`spawn` / `join`) and `async` / `await` tasks on a multi-core executor built into the language. Arguments are owned, so a task or thread never borrows the caller's data.
 - CodeFun compiles through a system C compiler and emits C11, making the generated code inspectable and usable with C tooling. **Trade-off:** a compatible C compiler is required; Rust compiles through `rustc` instead.
 
 ## Speed
@@ -92,12 +95,16 @@ fn main():
 - `permit fs_read "data/"` declares which files the program may read
 - `extern type File = close_file` gives a C handle an owner: borrowed, moved and closed by the usual rules
 - `extern fn sqrt(x: float) -> float` calls a C function, with `permit ffi "m"` and `--allow=ffi` (see below)
+- `trait Shape:` declares methods, `impl Shape for Square:` gives them bodies, and `fn total[T: Shape](v: &list[T])` uses them; the bound can also be written `fn total[T](v: &list[T]) -> int where T: Shape:`
+- `async fn fetch(n: int) -> int:` starts a task when called; `await task` waits for it on the current thread or parks the task it is in
+- `channel[int]()` carries values between threads and tasks: `ch.send(v)`, `ch.recv()`, `ch.close()`, `share(&ch)`; `sleep(ms)` waits without holding a worker
 
-**Keywords (24)**
+**Keywords (30)**
 
 ```
 let  mut  fn  if  elif  else  while  for  in  return  break  continue
 struct  const  import  permit  extern  list  pass  true  false  and  or  not
+trait  impl  async  await  channel  where
 ```
 
 **Your first program**

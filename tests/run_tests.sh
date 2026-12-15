@@ -10,7 +10,13 @@ for f in examples/ok/hello examples/ok/loops examples/ok/ownership examples/ok/m
          examples/ok/files examples/ok/generics examples/ok/threads examples/ok/lifetimes \
          tests/features/stress tests/features/borrows_ok tests/features/borrow_reborrow \
          tests/features/generics_threads tests/features/generic_type_args \
-         tests/features/generic_name_clash; do
+         examples/ok/traits examples/ok/async examples/ok/channels \
+         tests/features/generic_name_clash tests/features/traits \
+         tests/features/traits_multi_bound tests/features/traits_self \
+         tests/features/async_basic tests/features/async_nested tests/features/async_workers \
+         tests/features/async_threads tests/features/async_generic \
+         tests/features/channels tests/features/async_channels tests/features/where_clause \
+         tests/features/traits_module/main; do
     name=$(echo "$f" | tr '/' '_')
     out=$($W run $f.fun --leak-check --allow=fs_read,fs_write 2>/tmp/codefun_err.$$)
     rc=$?
@@ -21,6 +27,11 @@ for f in examples/ok/hello examples/ok/loops examples/ok/ownership examples/ok/m
 done
 
 if $W run --leak-check 2>&1 | grep -q "the file comes before the options"; then ok "options before the file are explained"; else bad "options before the file" "no hint"; fi
+printf 'fn main():\n    let x = "h\303\251llo" + nope\n' > /tmp/codefun_utf8.$$.fun
+a=$($W check /tmp/codefun_utf8.$$.fun 2>&1 | awk '/\^/{ print index($0, "^"); exit }')
+printf 'fn main():\n    let x = "hello" + nope\n' > /tmp/codefun_ascii.$$.fun
+b=$($W check /tmp/codefun_ascii.$$.fun 2>&1 | awk '/\^/{ print index($0, "^"); exit }')
+if [ -n "$a" ] && [ "$a" = "$b" ]; then ok "carets line up after non-ASCII text ($a)"; else bad "caret alignment with UTF-8" "utf8=$a ascii=$b"; fi
 printf '\357\273\277fn main():\n    print(1)\n' > /tmp/codefun_bom.$$.fun
 out=$($W run /tmp/codefun_bom.$$.fun 2>&1)
 if [ "$out" = "1" ]; then ok "a leading byte-order mark is ignored"; else bad "byte-order mark" "$out"; fi
@@ -58,6 +69,36 @@ check_reject examples/bad/uninitialized.fun 0202 0201
 check_reject examples/bad/spin_forever.fun 0501
 check_reject examples/bad/sandbox_escape.fun 0601
 check_reject examples/bad/struct_refs.fun 0101
+check_reject tests/reject/async_ref_param.fun 0101
+check_reject tests/reject/async_main.fun 0101
+check_reject tests/reject/async_spawn.fun 0101
+check_reject tests/reject/async_await_non_task.fun 0101
+check_reject tests/reject/async_task_in_struct.fun 0101
+check_reject tests/reject/async_moved_task.fun 0201
+check_reject tests/reject/async_await_twice.fun 0201
+check_reject tests/reject/async_in_impl.fun 0101
+check_reject tests/reject/channel_ref.fun 0101
+check_reject tests/reject/channel_task.fun 0101
+check_reject tests/reject/channel_moved.fun 0201
+check_reject tests/reject/channel_clone.fun 0101
+check_reject tests/reject/send_non_channel.fun 0101
+check_reject tests/reject/recv_non_channel.fun 0101
+check_reject tests/reject/sleep_type.fun 0101
+check_reject tests/reject/where_unknown_param.fun 0001
+check_reject tests/reject/where_bound.fun 0104
+check_reject tests/reject/trait_missing_method.fun 0104
+check_reject tests/reject/trait_multi_bound_unmet.fun 0104 0102
+check_reject tests/reject/trait_extra_method.fun 0104
+check_reject tests/reject/trait_wrong_signature.fun 0104
+check_reject tests/reject/trait_duplicate_impl.fun 0104
+check_reject tests/reject/trait_duplicate_method.fun 0104
+check_reject tests/reject/trait_unknown.fun 0104
+check_reject tests/reject/trait_unknown_bound.fun 0104
+check_reject tests/reject/trait_bound_unmet.fun 0104 0102
+check_reject tests/reject/trait_ambiguous_method.fun 0104
+check_reject tests/reject/trait_self_outside.fun 0104
+check_reject tests/reject/trait_no_receiver.fun 0104
+check_reject tests/reject/trait_generic_target.fun 0104 0101
 check_reject tests/reject/borrow_mut_aliasing.fun 0301 0204
 check_reject tests/reject/borrow_returned_alias.fun 0301
 check_reject tests/reject/borrow_returned_realloc.fun 0301

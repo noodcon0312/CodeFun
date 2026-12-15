@@ -45,7 +45,12 @@ static int locof(Loc l) {
 static char *newtmp(void) { return xfmt("t%d", tmpn++); }
 static char *mangle(const char *key) {
     Buf b = {0};
-    for (const char *p = key; *p; p++) { if (*p == '.') buf_puts(&b, "__"); else buf_putc(&b, *p); }
+    for (const char *p = key; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '.') buf_puts(&b, "__");
+        else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') buf_putc(&b, (char)c);
+        else buf_putc(&b, '_');
+    }
     return b.p;
 }
 static char *fname(FnDecl *f) { return xfmt("wf_%s", mangle(f->key)); }
@@ -63,6 +68,8 @@ static char *tkey(Type *t) {
     case TY_STRUCT: return xfmt("S(%s)", t->sd->key);
     case TY_REF: return xfmt("R%d(%s)", t->mut, tkey(t->elem));
     case TY_HANDLE: return xfmt("H(%s)", tkey(t->elem));
+    case TY_TASK: return xfmt("T(%s)", tkey(t->elem));
+    case TY_CHAN: return xfmt("C(%s)", tkey(t->elem));
     default: return "e";
     }
 }
@@ -78,6 +85,16 @@ static void type_funcs(Type *t, const char *cn) {
         else buf_puts(b, "    (void)r;\n");
         buf_puts(b, "    memset(p, 0, sizeof *p);\n}\n");
         buf_printf(b, "static %s c_%s(const %s *p, int32_t loc) {\n    w_panic(loc, \"a thread handle cannot be copied\");\n    return *p;\n}\n", cn, cn, cn);
+        return;
+    }
+    if (t->kind == TY_CHAN) {
+        buf_printf(b, "static void d_%s(%s *p) {\n    if (!p->live) return;\n    p->live = 0;\n    w_chan_drop(p->c);\n    memset(p, 0, sizeof *p);\n}\n", cn, cn);
+        buf_printf(b, "static %s c_%s(const %s *p, int32_t loc) {\n    w_panic(loc, \"a channel cannot be copied; share it with `share`\");\n    return *p;\n}\n", cn, cn, cn);
+        return;
+    }
+    if (t->kind == TY_TASK) {
+        buf_printf(b, "static void d_%s(%s *p) {\n    if (!p->live) return;\n    p->live = 0;\n    w_task_drop(p->t);\n    memset(p, 0, sizeof *p);\n}\n", cn, cn);
+        buf_printf(b, "static %s c_%s(const %s *p, int32_t loc) {\n    w_panic(loc, \"a task cannot be copied\");\n    return *p;\n}\n", cn, cn, cn);
         return;
     }
     if (t->kind == TY_STRUCT && t->sd->close) {
@@ -132,6 +149,16 @@ static const char *reg_type(Type *t, char *key) {
         cn = xfmt("A%d", ntypes++);
         ent.key = key; ent.cname = cn; vpush(tys, ent);
         buf_printf(&types, "typedef struct { %s a[%lld]; } %s;\n", en, (long long)t->n, cn);
+        type_funcs(t, cn);
+    } else if (t->kind == TY_CHAN) {
+        cn = xfmt("C%d", ntypes++);
+        ent.key = key; ent.cname = cn; vpush(tys, ent);
+        buf_printf(&types, "typedef struct { w_chan *c; int live; } %s;\n", cn);
+        type_funcs(t, cn);
+    } else if (t->kind == TY_TASK) {
+        cn = xfmt("T%d", ntypes++);
+        ent.key = key; ent.cname = cn; vpush(tys, ent);
+        buf_printf(&types, "typedef struct { w_task *t; int live; } %s;\n", cn);
         type_funcs(t, cn);
     } else if (t->kind == TY_HANDLE) {
         cn = xfmt("H%d", ntypes++);
@@ -341,9 +368,9 @@ static char *gen_call(Expr *e) {
         buf_printf(&b, "%s(", fname(e->fn));
         for (int i = 0; i < e->nargs; i++) buf_printf(&b, "%s%s", i ? ", " : "", a[i]);
         buf_putc(&b, ')');
-        if (!e->fn->ret || e->fn->ret->kind == TY_UNIT) { emit("%s;", b.p); return "0"; }
+        if (!e->fn->is_async && (!e->fn->ret || e->fn->ret->kind == TY_UNIT)) { emit("%s;", b.p); return "0"; }
         char *t = newtmp();
-        emit("%s %s = %s;", ct(e->fn->ret), t, b.p);
+        emit("%s %s = %s;", ct(e->ty ? e->ty : e->fn->ret), t, b.p);
         return t;
     }
     Expr **A = e->args;
@@ -378,6 +405,7 @@ static char *gen_call(Expr *e) {
     }
     case B_LEN: {
         Type *st = strip_ref(A[0]->ty);
+        if (st->kind == TY_CHAN) return xfmt("w_chan_len((%s)->c)", gborrow(A[0]));
         if (st->kind == TY_ARRAY) {
             if (has_side(A[0])) (void)gbase(A[0]);
             return xfmt("INT64_C(%lld)", (long long)st->n);
@@ -457,6 +485,59 @@ static char *gen_call(Expr *e) {
         char *q = gborrow(A[1]);
         emit("w_write_file(%s, %s, %d);", p, q, loc);
         return "0";
+    }
+    case B_SLEEP: {
+        char *v = gv(A[0]);
+        emit("w_sleep(%s, %d);", v, loc);
+        return "0";
+    }
+    case B_SEND: {
+        Type *el = strip_ref(A[0]->ty)->elem;
+        char *p = gborrow(A[0]);
+        if (el && needs_drop(el)) {
+            char *v = gv(A[1]);
+            emit("w_chan_send((%s)->c, &%s, (int64_t)sizeof %s, %d);", p, v, v, loc);
+        } else {
+            char *v = gborrow(A[1]);
+            emit("w_chan_send((%s)->c, %s, (int64_t)sizeof(%s), %d);", p, v, ct(el), loc);
+        }
+        return "0";
+    }
+    case B_RECV: {
+        Type *el = strip_ref(A[0]->ty)->elem;
+        char *p = gborrow(A[0]);
+        char *t = newtmp();
+        emit("%s %s;", ct(el), t);
+        emit("w_chan_recv((%s)->c, &%s, (int64_t)sizeof %s, %d);", p, t, t, loc);
+        return t;
+    }
+    case B_CLOSE_CHAN: {
+        char *p = gborrow(A[0]);
+        emit("w_chan_close((%s)->c);", p);
+        return "0";
+    }
+    case B_SHARE: {
+        Type *cty = strip_ref(A[0]->ty);
+        char *p = gborrow(A[0]);
+        char *t = newtmp();
+        emit("w_chan_share((%s)->c);", p);
+        emit("%s %s = {(%s)->c, 1};", ct(cty), t, p);
+        return t;
+    }
+    case B_AWAIT: {
+        Type *tk = A[0]->ty;
+        Type *rt_ = tk->elem;
+        char *h = gv(A[0]);
+        if (!rt_ || rt_->kind == TY_UNIT) {
+            emit("w_task_await(%s.t, NULL, 0, %d);", h, loc);
+            emit("%s.live = 0;", h);
+            return "0";
+        }
+        char *t = newtmp();
+        emit("%s %s;", ct(rt_), t);
+        emit("w_task_await(%s.t, &%s, (int64_t)sizeof %s, %d);", h, t, t, loc);
+        emit("%s.live = 0;", h);
+        return t;
     }
     case B_JOIN: {
         Type *ht = A[0]->ty;
@@ -569,6 +650,7 @@ static char *gv(Expr *e) {
         return t;
     }
     case E_LISTNEW: return xfmt("(%s){0}", ct(e->ty));
+    case E_CHANNEW: return xfmt("(%s){w_chan_new(), 1}", ct(e->ty));
     default: break;
     }
     return "0";
@@ -726,14 +808,15 @@ static void gen_body(Block *b) {
     pop_scope();
 }
 
-static char *fn_sig(FnDecl *f) {
+static char *fn_sig_named(FnDecl *f, const char *name) {
     Buf b = {0};
-    buf_printf(&b, "%s %s(", (!f->ret || f->ret->kind == TY_UNIT) ? "void" : ct(f->ret), fname(f));
+    buf_printf(&b, "%s %s(", (!f->ret || f->ret->kind == TY_UNIT) ? "void" : ct(f->ret), name);
     if (f->np == 0) buf_puts(&b, "void");
     for (int i = 0; i < f->np; i++) buf_printf(&b, "%s%s v%d", i ? ", " : "", ct(f->params[i].ty), f->params[i].var->id);
     buf_putc(&b, ')');
     return b.p;
 }
+static char *fn_sig(FnDecl *f) { return fn_sig_named(f, fname(f)); }
 
 /* an `extern fn` becomes a normal looking function that converts the arguments and calls the C symbol,
  * so every call site is emitted like any other call */
@@ -770,6 +853,44 @@ static void gen_extern(FnDecl *f) {
     buf_printf(&funcs, "static inline %s {\n    %sw_ext%d(%s);\n}\n\n", sig, unit ? "" : "return ", id, call.p ? call.p : "");
 }
 
+static void gen_async_support(FnDecl *f, const char *inner) {
+    int loc = locof(f->loc);
+    int unit = !f->ret || f->ret->kind == TY_UNIT;
+    char *key = mangle(f->key);
+    Type tk;
+    memset(&tk, 0, sizeof tk);
+    tk.kind = TY_TASK;
+    tk.elem = f->ret ? f->ret : ty_unit;
+    Buf b = {0};
+    buf_printf(&b, "typedef struct { w_task *t;");
+    for (int i = 0; i < f->np; i++) buf_printf(&b, " %s a%d;", ct(f->params[i].ty), i);
+    buf_printf(&b, " } A_%s;\n", key);
+    buf_printf(&b, "static void %s__body(void *w_p) {\n    A_%s *w_a = (A_%s *)w_p;\n", fname(f), key, key);
+    if (unit) {
+        buf_printf(&b, "    %s(", inner);
+        for (int i = 0; i < f->np; i++) buf_printf(&b, "%sw_a->a%d", i ? ", " : "", i);
+        buf_printf(&b, ");\n    w_task_set_result(w_a->t, NULL, 0, %d);\n}\n", loc);
+    } else {
+        buf_printf(&b, "    %s w_r = %s(", ct(f->ret), inner);
+        for (int i = 0; i < f->np; i++) buf_printf(&b, "%sw_a->a%d", i ? ", " : "", i);
+        buf_printf(&b, ");\n    w_task_set_result(w_a->t, &w_r, (int64_t)sizeof w_r, %d);\n}\n", loc);
+    }
+    buf_printf(&b, "static inline %s %s(", ct(&tk), fname(f));
+    if (f->np == 0) buf_puts(&b, "void");
+    for (int i = 0; i < f->np; i++) buf_printf(&b, "%s%s v%d", i ? ", " : "", ct(f->params[i].ty), f->params[i].var->id);
+    buf_printf(&b, ") {\n    A_%s *w_p = (A_%s *)w_alloc((int64_t)sizeof *w_p, %d);\n", key, key, loc);
+    for (int i = 0; i < f->np; i++) buf_printf(&b, "    w_p->a%d = v%d;\n", i, f->params[i].var->id);
+    buf_puts(&b, "    w_p->t = NULL;\n");
+    buf_printf(&b, "    w_task *w_t = w_task_new(%s__body, w_p, (int64_t)sizeof *w_p, (int64_t)%s, %d);\n",
+               fname(f), unit ? "0" : xfmt("sizeof(%s)", ct(f->ret)), loc);
+    buf_printf(&b, "    %s w_h = {w_t, 1};\n    return w_h;\n}\n\n", ct(&tk));
+    buf_printf(&protos, "static inline %s %s(", ct(&tk), fname(f));
+    if (f->np == 0) buf_puts(&protos, "void");
+    for (int i = 0; i < f->np; i++) buf_printf(&protos, "%s%s v%d", i ? ", " : "", ct(f->params[i].ty), f->params[i].var->id);
+    buf_puts(&protos, ");\n");
+    buf_puts(&jobs, b.p);
+}
+
 static void gen_fn(FnDecl *f) {
     if (f->is_extern) { gen_extern(f); return; }
     curf = f;
@@ -788,9 +909,11 @@ static void gen_fn(FnDecl *f) {
         if (depthon) emit("w_depth--;");
     } else emit("w_unreachable();");
     pop_scope();
-    char *sig = fn_sig(f);
+    char *body_name = f->is_async ? xfmt("%s__inner", mangle(f->key)) : fname(f);
+    char *sig = fn_sig_named(f, body_name);
     buf_printf(&protos, "static %s%s;\n", f->recursive ? "" : "inline ", sig);
     buf_printf(&funcs, "static %s%s {\n%s}\n\n", f->recursive ? "" : "inline ", sig, body.p ? body.p : "");
+    if (f->is_async) gen_async_support(f, body_name);
 }
 
 static void mark_reach(FnDecl *root) {
