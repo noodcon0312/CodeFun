@@ -214,11 +214,45 @@ static void link_step(int *n) {
         perr(cur()->loc, "split the expression into smaller parts", "expression is nested too deeply (limit %d)", MAX_EXPR_DEPTH);
 }
 
+static int looks_like_type_args(void) {
+    int i = pp, depth = 0;
+    while (T.a[i].k != T_EOF) {
+        int k = T.a[i].k;
+        if (k == P_LB) depth++;
+        else if (k == P_RB) {
+            depth--;
+            if (depth == 0) return T.a[i + 1].k == P_LP;
+        } else if (k == T_NEWLINE || k == P_LP || k == P_RP || k == P_COLON) return 0;
+        i++;
+    }
+    return 0;
+}
+
 static Expr *parse_postfix(void) {
     int links = 0;
     Expr *e = parse_primary();
     for (;;) {
-        if (at(P_LP)) {
+        if (at(P_LB) && looks_like_type_args()) {
+            adv();
+            VEC_OF(Type *) ts = {0};
+            if (!at(P_RB)) {
+                vpush(ts, parse_type());
+                while (accept(P_COMMA)) vpush(ts, parse_type());
+            }
+            expect(P_RB);
+            expect(P_LP);
+            Expr *c = mke(E_CALL, e->loc);
+            c->a = e;
+            c->ctargs = ts.a; c->nctargs = ts.n;
+            VEC_OF(Expr *) v = {0};
+            while (!at(P_RP)) {
+                vpush(v, parse_expr());
+                if (!accept(P_COMMA)) break;
+            }
+            expect(P_RP);
+            c->args = v.a; c->nargs = v.n;
+            e = fin(c);
+        } else if (at(P_LP)) {
             adv();
             Expr *c = mke(E_CALL, e->loc);
             c->a = e;

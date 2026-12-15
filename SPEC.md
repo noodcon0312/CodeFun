@@ -310,7 +310,10 @@ fn make_list[T](n: int) -> list[T]:
 * Arguments are inferred at the call site: `let p = Pair(1, 2)` specializes to `Pair[int]`. When the arguments do not fix
   a parameter, the expected type of the expression is used too, so `let v: list[int] = make_list(3)` works.
   A parameter that nothing determines is an error.
-* A struct is built through its type name: `Pair(1, 2)`, also `Pair[int](1, 2)`.
+* A struct is built through its type name: `Pair(1, 2)`. Writing the arguments out
+  (`Pair[int](1, 2)`, `empty[int]()`, `id[str](v)`) is allowed too and is the way to call a generic function
+  whose parameters nothing else determines. The count is checked, and giving type arguments to a function or
+  struct that is not generic is an error.
 * Type parameters may appear anywhere a type may: `list[T]`, `[T; 4]`, `Pair[T]`, `&T`, `JoinHandle[T]`.
 * Specializations of the same generic function with different types are independent; the resource analysis, the borrow
   checker and the runtime limits treat each one like a normal function.
@@ -343,7 +346,9 @@ fn tag['a, 'b](text: &'a str, mark: &'b str) -> &'a str:
 * If it takes two or more reference parameters and returns a reference without a lifetime, that is error `0206`
   ("missing lifetime specifier"): the compiler will not guess.
 * Inside the body, a `return` whose reference comes from a different named lifetime than the one in the signature is
-  error `0205`, so the promise the caller relies on is enforced, not documented.
+  error `0205`, so the promise the caller relies on is enforced, not documented. The check follows place expressions
+  (`&v[0].name` belongs to the lifetime of `v`) and function calls (calling `f(y)` gives the lifetime `y` was passed
+  with, not the callee's own parameter name).
 * Lifetimes are erased before C is generated: they cost nothing at run time.
 * References still cannot be stored in structs, arrays or lists (section 4, rule 9), so no lifetime outlives the
   function call that produced it.

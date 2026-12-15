@@ -112,6 +112,7 @@ struct Expr {
     Expr *a, *b;
     Expr **args; int nargs;
     Type *tref;
+    Type **ctargs; int nctargs;
     char *name;
     Var *var;
     FnDecl *fn;
@@ -181,6 +182,8 @@ struct FnDecl {
     char **ltparams;
     int nltparams;
     FnDecl *origin;
+    Type **targs;
+    int ntargs;
 };
 struct StructDecl {
     char *name, *key, *mod;

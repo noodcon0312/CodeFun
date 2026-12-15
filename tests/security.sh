@@ -369,5 +369,14 @@ t "B76 a moved string cannot be used by the parent" "$(rc $W check th5.fun)" 1
 awk 'BEGIN { print "fn work(n: int) -> int:\n    return n * n"; print "fn main():"; for (i = 0; i < 200; i++) print "    let h" i " = spawn(work, " i ")"; print "    let mut total = 0"; for (i = 0; i < 200; i++) print "    total += join(h" i ")"; print "    print(total)" }' > th6.fun
 t "B76 200 threads joined in order" "$($W run th6.fun 2>&1)" "2646700"
 
+printf 'fn work(n: int) -> int:\n    return n\n\nfn main():\n    let h = spawn(work, 1)\n    print(join(h))\n' > th7.fun
+t "B77 a handle type without its argument is rejected" "$(rc $W check th7.fun)" 0
+printf 'fn main():\n    let h: JoinHandle = 1\n    print(h)\n' > th8.fun
+t "B77 bare JoinHandle rejected" "$(rc $W check th8.fun)" 1
+printf 'permit fs_write "data/"\nfn hog(rounds: int) -> int:\n    let mut big = to_str("")\n    let mut i = 0\n    while i < 100:\n        big += "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"\n        i += 1\n    let mut j = 0\n    while j < rounds:\n        write_file("data/x.txt", &big)\n        j += 1\n    return j\n\nfn main():\n    let a = spawn(hog, 40)\n    let b = spawn(hog, 40)\n    let c = spawn(hog, 40)\n    let d = spawn(hog, 40)\n    let e = spawn(hog, 40)\n    let f = spawn(hog, 40)\n    let g = spawn(hog, 40)\n    let h = spawn(hog, 40)\n    print(join(a), join(b), join(c), join(d), join(e), join(f), join(g), join(h))\n' > th9.fun
+out=$($W run th9.fun --allow=fs_write --max-file=1 2>&1); rc=$?
+t "B77 the file quota holds across threads" "$rc" 101
+t "B77 the quota error is never garbled" "$(printf '%s' "$out" | grep -c 'runtime error: codefun:')" 0
+
 cd /; rm -rf "$T"
 echo "$pass passed, $fail failed"; [ $fail -eq 0 ]

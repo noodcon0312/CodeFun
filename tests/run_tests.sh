@@ -9,7 +9,8 @@ echo "== accepted programs (output must match, no leaks)"
 for f in examples/ok/hello examples/ok/loops examples/ok/ownership examples/ok/modules/main \
          examples/ok/files examples/ok/generics examples/ok/threads examples/ok/lifetimes \
          tests/features/stress tests/features/borrows_ok tests/features/borrow_reborrow \
-         tests/features/generics_threads; do
+         tests/features/generics_threads tests/features/generic_type_args \
+         tests/features/generic_name_clash; do
     name=$(echo "$f" | tr '/' '_')
     out=$($W run $f.fun --leak-check --allow=fs_read,fs_write 2>/tmp/codefun_err.$$)
     rc=$?
@@ -57,6 +58,9 @@ check_reject tests/reject/args_past_16.fun 0403
 check_reject tests/reject/const_let.fun 0403
 check_reject tests/reject/permit_empty.fun 0601
 check_reject tests/reject/lifetime_mismatch.fun 0205
+check_reject tests/reject/lifetime_through_call.fun 0205
+check_reject tests/reject/lifetime_through_index.fun 0205
+check_reject tests/reject/join_no_typearg.fun 0101
 check_reject tests/reject/lifetime_missing.fun 0206
 check_reject tests/reject/thread_ref_param.fun 0101
 check_reject tests/reject/generic_no_infer.fun 0101

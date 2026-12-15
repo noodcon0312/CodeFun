@@ -362,6 +362,10 @@ static Expr *clone_expr(Expr *e, char **tps, int ntps, Type **targs) {
         for (int i = 0; i < e->nargs; i++) r->args[i] = clone_expr(e->args[i], tps, ntps, targs);
     }
     if (e->tref) r->tref = subst_type(e->tref, tps, ntps, targs);
+    if (e->ctargs) {
+        r->ctargs = xalloc(sizeof(Type *) * (size_t)(e->nctargs > 0 ? e->nctargs : 1));
+        for (int i = 0; i < e->nctargs; i++) r->ctargs[i] = subst_type(e->ctargs[i], tps, ntps, targs);
+    }
     return r;
 }
 #define MAX_INSTANTIATIONS 512
@@ -377,11 +381,24 @@ static int instantiation_budget(const char *name, Loc at) {
     }
     return 0;
 }
+static int same_targs(Type **a, int na, Type **b, int nb) {
+    if (na != nb) return 0;
+    for (int i = 0; i < na; i++) if (!teq(a[i], b[i])) return 0;
+    return 1;
+}
+static char *inst_key_n(const char *base, Type **targs, int ntargs, int n) {
+    char *k = inst_key(base, targs, ntargs);
+    return n == 0 ? k : xfmt("%s_%d", k, n);
+}
 static StructDecl *instantiate_struct(StructDecl *tmpl, Type **targs, int ntargs, Loc at) {
     if (!tmpl || tmpl->ntparams == 0) return tmpl;
     char *key = inst_key(tmpl->key, targs, ntargs);
     StructDecl *ex = find_struct(key);
-    if (ex) return ex;
+    for (int n = 1; ex; n++) {
+        if (ex->generic_origin == tmpl && same_targs(ex->gtargs, ex->ngtargs, targs, ntargs)) return ex;
+        key = inst_key_n(tmpl->key, targs, ntargs, n);
+        ex = find_struct(key);
+    }
     if (!instantiation_budget(tmpl->name, at)) return tmpl;
     StructDecl *s = xalloc(sizeof(StructDecl));
     s->name = tmpl->name;
@@ -441,7 +458,11 @@ static FnDecl *instantiate_fn(FnDecl *tmpl, Type **targs, int ntargs, Loc at) {
     if (!tmpl || tmpl->ntparams == 0) return tmpl;
     char *key = inst_key(tmpl->key, targs, ntargs);
     FnDecl *ex = find_fn(key);
-    if (ex) return ex;
+    for (int n = 1; ex; n++) {
+        if (ex->origin == tmpl && same_targs(ex->targs, ex->ntargs, targs, ntargs)) return ex;
+        key = inst_key_n(tmpl->key, targs, ntargs, n);
+        ex = find_fn(key);
+    }
     if (!instantiation_budget(tmpl->name, at)) return tmpl;
     FnDecl *f = xalloc(sizeof(FnDecl));
     f->name = tmpl->name;
@@ -452,6 +473,9 @@ static FnDecl *instantiate_fn(FnDecl *tmpl, Type **targs, int ntargs, Loc at) {
     f->origin = tmpl;
     f->ltparams = tmpl->ltparams;
     f->nltparams = tmpl->nltparams;
+    f->ntargs = ntargs;
+    f->targs = xalloc(sizeof(Type *) * (size_t)(ntargs > 0 ? ntargs : 1));
+    for (int i = 0; i < ntargs; i++) f->targs[i] = clone_type(targs[i]);
     f->np = tmpl->np;
     f->params = xalloc(sizeof(Param) * (size_t)(tmpl->np > 0 ? tmpl->np : 1));
     for (int i = 0; i < tmpl->np; i++) {
@@ -475,6 +499,28 @@ static FnDecl *instantiate_fn(FnDecl *tmpl, Type **targs, int ntargs, Loc at) {
     process_lifetimes(f);
     return f;
 }
+static int apply_explicit_targs(Expr *e, char **tps, int ntps, const char *owner, Type **targs, int *bound) {
+    if (e->nctargs == 0) return 1;
+    if (ntps == 0) {
+        Diag *d = derr("0101", "type", e->loc, "`%s` does not take type arguments", owner);
+        dlabel(d, "only a generic function or struct accepts `[...]` here");
+        dhelp(d, "remove the brackets, or declare it with `fn %s[T](...)`", owner);
+        return 0;
+    }
+    if (e->nctargs != ntps) {
+        Diag *d = derr("0103", "type", e->loc, "`%s` takes %d type argument%s but %d %s supplied", owner, ntps, ntps == 1 ? "" : "s", e->nctargs, e->nctargs == 1 ? "was" : "were");
+        dlabel(d, "wrong number of type arguments");
+        return 0;
+    }
+    for (int i = 0; i < ntps; i++) {
+        rt(e->ctargs[i], 1);
+        if (e->ctargs[i]->kind == TY_ERR) return 0;
+        targs[i] = e->ctargs[i];
+        bound[i] = 1;
+    }
+    return 1;
+}
+
 static void unify_type(Type *pat, Type *arg, FnDecl *tmpl, Type **targs, int *bound, Loc at) {
     if (!pat || !arg || arg->kind == TY_ERR) return;
     if (pat->kind == TY_PARAM) {
@@ -666,6 +712,16 @@ int is_place(Expr *e) {
     default: return 0;
     }
 }
+static char *place_ltime(Expr *e) {
+    if (!e) return NULL;
+    if (e->a && e->a->ty && e->a->ty->kind == TY_REF && e->a->ty->ltime) return e->a->ty->ltime;
+    switch (e->kind) {
+    case E_IDENT: return e->var && e->var->ty && e->var->ty->kind == TY_REF ? e->var->ty->ltime : NULL;
+    case E_DEREF: case E_FIELD: case E_INDEX: return place_ltime(e->a);
+    default: return NULL;
+    }
+}
+
 Var *place_root_var(Expr *e) {
     switch (e->kind) {
     case E_IDENT: return e->var;
@@ -793,6 +849,13 @@ static Type *rt(Type *t, int top) {
     case TY_NAMED: {
         if (find_tparam_in(cur_tparams, cur_ntparams, t->name) >= 0) {
             t->kind = TY_PARAM;
+            break;
+        }
+        if (!strcmp(canon_key(t->name), "JoinHandle")) {
+            Diag *d = derr("0101", "type", t->loc, "`JoinHandle` needs the type of the value the thread returns");
+            dlabel(d, "missing type argument");
+            dhelp(d, "write the return type of the thread function, for example `JoinHandle[int]`");
+            t->kind = TY_ERR;
             break;
         }
         StructDecl *sd = find_struct(t->name);
@@ -1147,6 +1210,25 @@ static Type *tc_builtin(Expr *e, int bi, Expr **args, int n, int recvdone) {
 #undef WANT
 }
 
+static char *call_ltime(FnDecl *f, Expr **args, int total) {
+    if (!f || !f->ret || f->ret->kind != TY_REF || !f->ret->ltime) return NULL;
+    const char *want = f->ret->ltime;
+    for (int i = 0; i < total && i < f->np; i++) {
+        Type *pt = f->params[i].ty;
+        if (!pt || pt->kind != TY_REF || !pt->ltime || strcmp(pt->ltime, want)) continue;
+        Type *at = args[i] ? args[i]->ty : NULL;
+        if (at && at->kind == TY_REF && at->ltime) return at->ltime;
+    }
+    return NULL;
+}
+static Type *call_ret_type(FnDecl *f, Expr **args, int total) {
+    Type *r = f->ret ? f->ret : ty_unit;
+    if (r->kind != TY_REF || !r->ltime) return r;
+    Type *c = clone_type(r);
+    c->ltime = call_ltime(f, args, total);
+    return c;
+}
+
 static Type *tc_call(Expr *e) {
     Expr *c = e->a;
     char *name = NULL, *qual = NULL;
@@ -1172,6 +1254,10 @@ static Type *tc_call(Expr *e) {
     }
 
     if (!recv && !qual && name && !strcmp(name, "spawn") && !find_fn(mkkey(mod0, name)) && !find_struct(mkkey(mod0, name))) {
+        if (e->nctargs) {
+            apply_explicit_targs(e, NULL, 0, "spawn", NULL, NULL);
+            return ty_err;
+        }
         if (e->nargs < 1) {
             Diag *d = derr("0103", "type", e->loc, "`spawn` takes a function name and its arguments but none were supplied");
             dlabel(d, "wrong number of arguments");
@@ -1326,6 +1412,10 @@ static Type *tc_call(Expr *e) {
     e->args = args; e->nargs = total;
 
     if (sd) {
+        if (e->nctargs && sd->ntparams == 0) {
+            apply_explicit_targs(e, NULL, 0, sd->name, NULL, NULL);
+            return ty_err;
+        }
         if (sd->close) {
             Diag *d = derr("0101", "type", e->loc, "`%s` comes from C and cannot be built in CodeFun", sd->name);
             dlabel(d, "only an `extern fn` can return one");
@@ -1341,6 +1431,7 @@ static Type *tc_call(Expr *e) {
             Type **targs = xalloc(sizeof(Type *) * (size_t)sd->ntparams);
             int *bound = xalloc(sizeof(int) * (size_t)sd->ntparams);
             Type **argtys = xalloc(sizeof(Type *) * (size_t)(total > 0 ? total : 1));
+            if (!apply_explicit_targs(e, sd->tparams, sd->ntparams, sd->name, targs, bound)) return ty_err;
             if (cur_expect && cur_expect->kind == TY_STRUCT && cur_expect->sd->generic_origin == sd
                 && cur_expect->sd->ngtargs == sd->ntparams) {
                 for (int i = 0; i < sd->ntparams; i++) {
@@ -1384,6 +1475,10 @@ static Type *tc_call(Expr *e) {
         return sd->ty;
     }
     if (fn) {
+        if (e->nctargs && fn->ntparams == 0) {
+            apply_explicit_targs(e, NULL, 0, fn->name, NULL, NULL);
+            return ty_err;
+        }
         if (fn->ntparams > 0) {
             if (total != fn->np) {
                 Diag *d = derr("0103", "type", e->loc, "function `%s` takes %d argument%s but %d %s supplied", fn->name, fn->np, fn->np == 1 ? "" : "s", total, total == 1 ? "was" : "were");
@@ -1395,6 +1490,7 @@ static Type *tc_call(Expr *e) {
             Type **targs = xalloc(sizeof(Type *) * (size_t)fn->ntparams);
             int *bound = xalloc(sizeof(int) * (size_t)fn->ntparams);
             Type **argtys = xalloc(sizeof(Type *) * (size_t)(total > 0 ? total : 1));
+            if (!apply_explicit_targs(e, fn->tparams, fn->ntparams, fn->name, targs, bound)) return ty_err;
             if (cur_expect && fn->ret && !type_has_param(cur_expect, fn->tparams, fn->ntparams))
                 unify_type(fn->ret, cur_expect, fn, targs, bound, e->loc);
             for (int i = 0; i < total; i++) {
@@ -1416,7 +1512,7 @@ static Type *tc_call(Expr *e) {
             e->fn = inst;
             if (fn0) vpush(fn0->calls, inst);
             for (int i = 0; i < total; i++) if (!assignable(inst->params[i].ty, argtys[i])) mismatch(args[i], inst->params[i].ty, argtys[i]);
-            return inst->ret ? inst->ret : ty_unit;
+            return call_ret_type(inst, args, total);
         }
         e->fn = fn;
         if (fn0) vpush(fn0->calls, fn);
@@ -1432,7 +1528,11 @@ static Type *tc_call(Expr *e) {
                 if (!assignable(pt, t)) mismatch(args[i], pt, t);
             }
         }
-        return fn->ret ? fn->ret : ty_unit;
+        return call_ret_type(fn, args, total);
+    }
+    if (e->nctargs) {
+        apply_explicit_targs(e, NULL, 0, name ? name : "this call", NULL, NULL);
+        return ty_err;
     }
     e->builtin = bi;
     return tc_builtin(e, bi, args, total, recv ? 1 : 0);
@@ -1520,10 +1620,16 @@ static Type *tc_expr_inner(Expr *e, Type *expect) {
                 dlabel(d, "`%s` is a shared reference", src_text(e->a->loc));
                 dhelp(d, "take the parameter as `&mut` instead");
             }
-            return ty_ref(it->elem, e->mut && it->mut);
+            Type *r = ty_ref(it->elem, e->mut && it->mut);
+            r->ltime = it->ltime;
+            return r;
         }
         if (e->mut && !place_mut(e->a)) report_not_mut(e->a, e->loc, 1);
-        return ty_ref(it, e->mut);
+        {
+            Type *r = ty_ref(it, e->mut);
+            r->ltime = place_ltime(e->a);
+            return r;
+        }
     }
     case E_CALL: return tc_call(e);
     case E_FIELD: {

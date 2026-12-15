@@ -60,14 +60,23 @@ static void w_unlock(void) { pthread_mutex_unlock(&w_lockobj); }
 
 
 W_NORETURN static void w_panic(int32_t loc, const char *fmt, ...) {
-    fflush(stdout);
-    fprintf(stderr, "codefun: runtime error: ");
+    char msg[2048];
+    int n;
     va_list ap;
+    fflush(stdout);
+    n = snprintf(msg, sizeof msg, "codefun: runtime error: ");
     va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
+    n += vsnprintf(msg + n, sizeof msg - (size_t)n, fmt, ap);
     va_end(ap);
-    fputc('\n', stderr);
-    if (loc != 0 && w_filetab) fprintf(stderr, "  --> %s:%d\n", w_filetab[(uint32_t)loc >> 20], (int)((uint32_t)loc & 0xFFFFF));
+    if (n > (int)sizeof msg - 1) n = (int)sizeof msg - 1;
+    if (loc != 0 && w_filetab) {
+        const char *path = w_filetab[(uint32_t)loc >> 20];
+        if (path) n += snprintf(msg + n, sizeof msg - (size_t)n, "\n  --> %s:%d", path, (int)((uint32_t)loc & 0xFFFFF));
+        if (n > (int)sizeof msg - 1) n = (int)sizeof msg - 1;
+    }
+    msg[n++] = '\n';
+    fwrite(msg, 1, (size_t)n, stderr);
+    fflush(stderr);
     exit(101);
 }
 #define w_unreachable() w_panic(0, "unreachable code reached")
@@ -500,9 +509,13 @@ static int w_put(FILE *f, const w_str *data, int sync) {
 static void w_write_file(const w_str *path, const w_str *data, int32_t loc) {
     char buf[4096], real[8192];
     w_path(path, 1, buf, sizeof buf, loc);
-    if (w_file_used >= w_file_max || data->len > w_file_max - w_file_used)
+    w_lock();
+    if (w_file_used >= w_file_max || data->len > w_file_max - w_file_used) {
+        w_unlock();
         w_panic(loc, "file output limit exceeded (limit %lld MB)", (long long)(w_file_max >> 20));
+    }
     w_file_used += data->len;
+    w_unlock();
     if (!w_target(buf, 1, real, sizeof real, loc)) w_panic(loc, "cannot open `%s` for writing", buf);
 #ifdef _WIN32
     w_replace(real, buf, data, loc);
