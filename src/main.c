@@ -74,6 +74,15 @@ static char *quoted(const char *a) {
 }
 #endif
 
+/* windows has no setenv, and the child is started from the C runtime environment */
+static void set_env_var(const char *name, const char *val) {
+#ifdef _WIN32
+    if (_putenv_s(name, val) != 0) fprintf(stderr, "codefun: cannot set `%s`\n", name);
+#else
+    if (setenv(name, val, 1) != 0) fprintf(stderr, "codefun: cannot set `%s`\n", name);
+#endif
+}
+
 /* no shell, so file names are never read as commands.
  * returns the exit code, 127 not found, 126 not executable */
 static int spawn(char **argv) {
@@ -229,7 +238,7 @@ int main(int argc, char **argv) {
     if (workers > 0) {
         char buf[8];
         snprintf(buf, sizeof buf, "%d", workers);
-        setenv("CODEFUN_WORKERS", buf, 1);
+        set_env_var("CODEFUN_WORKERS", buf);
     }
     if (lim.memmb < 1 || lim.stack < 1 || lim.outmb < 1 || lim.cpu < 1 || lim.filemb < 0
         || lim.memmb > MAX_LIMIT_MB || lim.outmb > MAX_LIMIT_MB || lim.filemb > MAX_LIMIT_MB) {

@@ -27,8 +27,34 @@
 #if defined(W_POSIX) && !defined(CODEFUN_NO_FIBERS)
 #define W_FIBERS 1
 #include <ucontext.h>
+/* the context routines are deprecated on macos (and by posix, which obsoleted them) but they are the
+ * only portable way to run a task on its own stack, so they are used on purpose and wrapped once here:
+ * a build with -Wall -Wextra must stay quiet whatever the system header says about them */
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+static int w_uc_get(ucontext_t *u) { return getcontext(u); }
+static void w_uc_swap(ucontext_t *o, ucontext_t *n) { swapcontext(o, n); }
+static void w_uc_make(ucontext_t *u, void (*fn)(void)) { makecontext(u, fn, 0); }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+#endif
+#if defined(__APPLE__) && defined(__clang__)
+/* the sdk deprecates the fibre api, and this file is one translation unit with the program it serves:
+ * keep that one class of warning from reaching a program that is built with -Wall */
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #endif
 #ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600     /* condition variables for channels */
+#endif
 #include <windows.h>
 #endif
 #if !defined(_Thread_local)
@@ -690,11 +716,11 @@ static void w_fiber_entry(void) {
     t->entry(t->arg);
     if (t->arg) { w_free(t->arg, t->argsize); t->arg = NULL; }
     t->ended = 1;
-    swapcontext(&t->ctx, &w_workctx);
+    w_uc_swap(&t->ctx, &w_workctx);
 }
 static void w_task_run(w_task *t) {
     w_cur = t;
-    swapcontext(&w_workctx, &t->ctx);
+    w_uc_swap(&w_workctx, &t->ctx);
     w_cur = NULL;
     pthread_mutex_lock(&w_sched);
     if (t->ended) {
@@ -791,7 +817,7 @@ static w_task *w_task_new(void (*entry)(void *), void *arg, int64_t argsize, int
     t->stack = st;
     /* the argument block starts with the task pointer, so the body can store its result */
     if (arg && argsize >= (int64_t)sizeof(w_task *)) *(w_task **)arg = t;
-    if (getcontext(&t->ctx) != 0) {
+    if (w_uc_get(&t->ctx) != 0) {
         munmap(st, total);
         w_mem_give(W_FIBER_STACK);
         w_tasks_done();
@@ -801,7 +827,7 @@ static w_task *w_task_new(void (*entry)(void *), void *arg, int64_t argsize, int
     t->ctx.uc_stack.ss_sp = st + ps;
     t->ctx.uc_stack.ss_size = (size_t)W_FIBER_STACK;
     t->ctx.uc_link = NULL;
-    makecontext(&t->ctx, w_fiber_entry, 0);
+    w_uc_make(&t->ctx, w_fiber_entry);
     pthread_mutex_lock(&w_sched);
     w_qpush(t);
     pthread_mutex_unlock(&w_sched);
@@ -819,7 +845,7 @@ static void w_task_wait(w_task *t, int32_t loc) {
             me->wnext = t->waiters;
             t->waiters = me;
             pthread_mutex_unlock(&w_sched);
-            swapcontext(&me->ctx, &w_workctx);
+            w_uc_swap(&me->ctx, &w_workctx);
             continue;
         }
         pthread_cond_wait(&w_done_cv, &w_sched);
@@ -873,7 +899,7 @@ static void w_task_drop(w_task *t) {
 typedef struct w_chan_node {
     struct w_chan_node *next;
     int64_t n;
-    char data[1];
+    char data[];
 } w_chan_node;
 typedef struct {
     int refs;
@@ -980,7 +1006,9 @@ static void w_chan_drop(w_chan *c) {
         w_free(n, (int64_t)sizeof *n + n->n);
         n = next;
     }
-#ifndef _WIN32
+#ifdef _WIN32
+    DeleteCriticalSection(&c->mu);
+#else
     pthread_cond_destroy(&c->cv);
     pthread_mutex_destroy(&c->mu);
 #endif
@@ -1026,7 +1054,7 @@ static void w_chan_recv(w_chan *c, void *dst, int64_t n, int32_t loc) {
             me->wnext = c->waiters;
             c->waiters = me;
             w_chan_unlock(c);
-            swapcontext(&me->ctx, &w_workctx);
+            w_uc_swap(&me->ctx, &w_workctx);
             w_chan_lock(c);
             continue;
         }
@@ -1149,7 +1177,7 @@ static void w_sleep(int64_t ms, int32_t loc) {
             }
             pthread_cond_broadcast(&w_tm_cv);
             pthread_mutex_unlock(&w_tm_mu);
-            swapcontext(&me->ctx, &w_workctx);
+            w_uc_swap(&me->ctx, &w_workctx);
             return;
         }
     }
